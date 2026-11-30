@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><title>Typeless Access help</title></head><body>
 <h1>Typeless Access</h1>
-<p>An NVDA add-on that makes the Typeless voice dictation app on Windows easier to use for blind NVDA users. Experimental. Tested with Typeless 2.11. Spoken messages are in Arabic.</p>
+<p>An NVDA add-on that makes the Typeless voice dictation app on Windows easier to use for blind NVDA users. Tested with Typeless 2.13. Spoken messages are in Arabic.</p>
 <h2>What it does</h2>
 <ul>
 <li>Announces when dictation starts and stops, with a short tone. It follows the quick tap of the right Alt key, the Typeless dictation key.</li>
@@ -20,6 +20,7 @@
 <li>NVDA+Alt+R: turn automatic reading of the dictated text on or off.</li>
 <li>NVDA+Alt+A: turn the start and stop announcements on or off. The dictated text is still read.</li>
 <li>NVDA+Alt+9: read your stats and streaks without opening the app.</li>
+<li>NVDA+Alt+K: install the add-on's key watcher again. A rarely needed repair.</li>
 </ul>
 <h2>Shortcuts inside the Typeless window</h2>
 <ul>
@@ -33,6 +34,8 @@
 <h2>The dictation key</h2>
 <p>The add-on knows that dictation started or stopped from a quick tap of the right Alt key, so the Typeless dictation key must be Right Alt. Left Alt is ignored. Holding the key down, or pressing it together with another key, is not counted as a tap.</p>
 <p>To set the key: open Typeless Settings, find Keyboard shortcuts, activate the shortcut beside Dictate, then press Right Alt. Test it in a text field.</p>
+<h2>Privacy and the key watcher</h2>
+<p>The add-on only watches for the quick tap of the right Alt key and the Alt+Shift combination used for translation. It does not record, store or send what you type. It keeps a small keyboard hook of its own, installed a few seconds after Typeless starts, because Typeless can otherwise take the right Alt key before NVDA sees it. If the dictation announcements ever stop, press NVDA+Alt+K to install the watcher again.</p>
 <p>Restart NVDA after installing or updating the add-on.</p>
 <h2>Contact</h2>
 <p>Mohammed Alfehaida, malfehaida@gmail.com. Suggestions are welcome.</p>
