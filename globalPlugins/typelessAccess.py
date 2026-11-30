@@ -30,12 +30,27 @@ try:
 except Exception:
 	getNVDAObjectFromEvent = None
 
+# Our announcements use the highest speech priority, so other speech does not push them out.
+try:
+	from speech.priorities import Spri
+except Exception:
+	Spri = None
+# Called whenever NVDA cuts speech off: the log shows when it ate one of our announcements.
+try:
+	from speech.extensions import pre_speechCanceled
+except Exception:
+	pre_speechCanceled = None
+
 CATEGORY = "Typeless"
+ADDON_VERSION = "1.0.0"
 POLL_MS = 300
 OBJID_CLIENT = -4
 AFTER_STOP_SECONDS = 30
 RIPE_POLLS = 3
 VK_RMENU = 0xA5  # the right Alt key
+SHIFT_KEYS = (0x10, 0xA0, 0xA1)
+TRANSLATE_HOLD_MAX_SECONDS = 6.0
+TRANSLATE_CONFIRM_MS = 700
 TAP_MAX_SECONDS = 1.0
 TAP_DEBOUNCE_SECONDS = 0.35
 # After this long without a second tap, ask the Typeless overlay whether it is still recording.
@@ -48,6 +63,21 @@ FALLBACK_DELAYS = (1800, 2500, 4000, 6000)
 # Reading the whole field is skipped when it proved slow (very large documents).
 SLOW_FIELD_SECONDS = 0.25
 PID_TTL_SECONDS = 30
+# A "this process is not Typeless" answer is remembered only briefly: right after the PC starts,
+# a process can be asked about before it is ready, and a long-lived "no" kept the add-on deaf.
+PID_MISS_TTL_SECONDS = 3
+# How long the add-on waits before it looks again for a Status window it could not find.
+STATUS_LOOKUP_BACKOFF_SECONDS = 1.5
+# No right-Alt press event for this long means a release was lost: forget the stale press.
+ALT_STALE_SECONDS = 2.0
+# If NVDA cuts speech off this soon after one of our announcements, we say it once more.
+SPEECH_CUT_SECONDS = 0.6
+# A tap can be lost while NVDA freezes, which turns every start into a stop and back.
+# Dictated text that arrives this soon after our own "stop" is the late text of that dictation.
+LATE_TEXT_SECONDS = 4.0
+# If the Typeless overlay is open this long after our last "stop" while we think dictation is off,
+# the next tap is read as a stop (we lost the start tap).
+OVERLAY_RESYNC_SECONDS = 60.0
 
 # Words Typeless shows that we translate instead of reading as is.
 KNOWN = {
@@ -75,6 +105,8 @@ _user32.GetWindowRect.restype = wintypes.BOOL
 _user32.FindWindowExW.argtypes = [wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR]
 _user32.FindWindowExW.restype = wintypes.HWND
 _user32.GetClipboardSequenceNumber.argtypes = []
+_user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+_user32.GetAsyncKeyState.restype = ctypes.c_short
 _user32.GetClipboardSequenceNumber.restype = wintypes.DWORD
 _user32.OpenClipboard.argtypes = [wintypes.HWND]
 _user32.OpenClipboard.restype = wintypes.BOOL
@@ -90,6 +122,95 @@ _kernel32.GlobalLock.restype = wintypes.LPVOID
 _kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
 _kernel32.GlobalUnlock.restype = wintypes.BOOL
 CF_UNICODETEXT = 13
+
+# Our own low-level keyboard hook. Windows calls the hook installed last first, so a hook installed
+# after Typeless has started sees the right-Alt key before Typeless can take it away from NVDA.
+WH_KEYBOARD_LL = 13
+WM_KEYDOWN = 0x0100
+WM_SYSKEYDOWN = 0x0104
+WM_QUIT = 0x0012
+WM_REHOOK = 0x8001  # WM_APP + 1: asks the hook thread to install the hook again
+LLKHF_EXTENDED = 0x01
+LLKHF_INJECTED = 0x10
+_LRESULT = ctypes.c_ssize_t
+_HOOKPROC = ctypes.WINFUNCTYPE(_LRESULT, ctypes.c_int, ctypes.c_size_t, ctypes.c_ssize_t)
+
+
+class _KBDLLHOOKSTRUCT(ctypes.Structure):
+	_fields_ = [
+		("vkCode", wintypes.DWORD),
+		("scanCode", wintypes.DWORD),
+		("flags", wintypes.DWORD),
+		("time", wintypes.DWORD),
+		("dwExtraInfo", ctypes.c_size_t),
+	]
+
+
+_user32.SetWindowsHookExW.argtypes = [ctypes.c_int, _HOOKPROC, ctypes.c_void_p, wintypes.DWORD]
+_user32.SetWindowsHookExW.restype = ctypes.c_void_p
+_user32.UnhookWindowsHookEx.argtypes = [ctypes.c_void_p]
+_user32.UnhookWindowsHookEx.restype = wintypes.BOOL
+_user32.CallNextHookEx.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t, ctypes.c_ssize_t]
+_user32.CallNextHookEx.restype = _LRESULT
+_user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
+_user32.GetMessageW.restype = ctypes.c_int
+_user32.PeekMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT, wintypes.UINT]
+_user32.PeekMessageW.restype = wintypes.BOOL
+_user32.PostThreadMessageW.argtypes = [wintypes.DWORD, wintypes.UINT, ctypes.c_size_t, ctypes.c_ssize_t]
+_user32.PostThreadMessageW.restype = wintypes.BOOL
+_kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+_kernel32.GetModuleHandleW.restype = ctypes.c_void_p
+_kernel32.GetCurrentThreadId.argtypes = []
+_kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+
+# Process list (Toolhelp): tells whether Typeless runs without needing any of its windows to exist yet.
+TH32CS_SNAPPROCESS = 0x2
+
+
+class _PROCESSENTRY32W(ctypes.Structure):
+	_fields_ = [
+		("dwSize", wintypes.DWORD),
+		("cntUsage", wintypes.DWORD),
+		("th32ProcessID", wintypes.DWORD),
+		("th32DefaultHeapID", ctypes.c_size_t),
+		("th32ModuleID", wintypes.DWORD),
+		("cntThreads", wintypes.DWORD),
+		("th32ParentProcessID", wintypes.DWORD),
+		("pcPriClassBase", wintypes.LONG),
+		("dwFlags", wintypes.DWORD),
+		("szExeFile", ctypes.c_wchar * 260),
+	]
+
+
+_kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+_kernel32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+_kernel32.Process32FirstW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_PROCESSENTRY32W)]
+_kernel32.Process32FirstW.restype = wintypes.BOOL
+_kernel32.Process32NextW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_PROCESSENTRY32W)]
+_kernel32.Process32NextW.restype = wintypes.BOOL
+_kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+_kernel32.CloseHandle.restype = wintypes.BOOL
+_INVALID_HANDLE = ctypes.c_void_p(-1).value
+
+
+def _typelessPids():
+	"""The process ids of every running Typeless process, read from the process list.
+	An empty set means Typeless is not running; None means the list could not be read."""
+	snap = _kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+	if not snap or snap == _INVALID_HANDLE:
+		return None
+	pids = set()
+	try:
+		entry = _PROCESSENTRY32W()
+		entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+		ok = _kernel32.Process32FirstW(snap, ctypes.byref(entry))
+		while ok:
+			if entry.szExeFile.lower().startswith("typeless"):
+				pids.add(entry.th32ProcessID)
+			ok = _kernel32.Process32NextW(snap, ctypes.byref(entry))
+	finally:
+		_kernel32.CloseHandle(snap)
+	return frozenset(pids)
 
 # Returned by _readClipboardText when another program holds the clipboard open.
 _BUSY = object()
@@ -142,14 +263,25 @@ class _ClipboardCatcher(threading.Thread):
 				text = _readClipboardText()
 				if text is _BUSY:
 					# Its writer still holds the clipboard: look again on the next round.
-					time.sleep(0.01)
+					time.sleep(0.005)
 					continue
 				lastSeq = seq
 				if text and text.strip() and text != self.before:
 					if not self.stopFlag:
+						log.info("TypelessAccess: clipboard text caught (%d characters)" % len(text.strip()))
 						wx.CallAfter(self.onText, self, text.strip())
 					return
-			time.sleep(0.01)
+				# Typeless may put the old clipboard back very fast: say what we saw.
+				if not text:
+					what = "empty or not text"
+				elif not text.strip():
+					what = "only spaces"
+				else:
+					what = "same text as before the dictation"
+				log.info("TypelessAccess: clipboard changed but gave no new text (%s)" % what)
+			time.sleep(0.005)
+		if not self.stopFlag:
+			log.info("TypelessAccess: clipboard watch ended without new text")
 
 
 def _windowText(hwnd):
@@ -171,8 +303,10 @@ _pidCache = {}
 def _pidIsTypeless(pid):
 	now = time.time()
 	hit = _pidCache.get(pid)
-	if hit is not None and 0 <= now - hit[1] < PID_TTL_SECONDS:
-		return hit[0]
+	if hit is not None:
+		ttl = PID_TTL_SECONDS if hit[0] else PID_MISS_TTL_SECONDS
+		if 0 <= now - hit[1] < ttl:
+			return hit[0]
 	try:
 		name = appModuleHandler.getAppNameFromProcessID(pid)
 	except Exception:
@@ -204,15 +338,20 @@ def _findTypelessWindow(title):
 	return found[0] if found else None
 
 
-def _statusExpanded(holder):
+def _statusExpanded(holder, force=False):
 	"""True while Typeless shows its large dictation overlay, False when it is the small idle icon,
-	None if the Status window is absent."""
+	None if the Status window is absent. While the window does not exist yet (just after the PC
+	starts), the search is repeated only every STATUS_LOOKUP_BACKOFF_SECONDS, so it does not load NVDA."""
 	hwnd = holder.get("hwnd")
 	if not hwnd or not _user32.IsWindow(hwnd):
+		now = time.time()
+		if not force and 0 <= now - holder.get("missAt", 0.0) < STATUS_LOOKUP_BACKOFF_SECONDS:
+			return None
 		hwnd = _findTypelessWindow("Status")
 		holder["hwnd"] = hwnd
-	if not hwnd:
-		return None
+		if not hwnd:
+			holder["missAt"] = now
+			return None
 	if not _user32.IsWindowVisible(hwnd):
 		return False
 	rect = wintypes.RECT()
@@ -226,7 +365,19 @@ _tlWindow = [None, 0]
 
 
 def _typelessAlive():
-	"""Cheap check that Typeless is running: remember one of its windows and test it."""
+	"""Is Typeless running? Asked of the process list, so it does not matter whether Typeless
+	has created any window yet (right after the PC starts it may have none)."""
+	try:
+		pids = _typelessPids()
+	except Exception:
+		pids = None
+	if pids is None:
+		return _typelessAliveByWindows()
+	return bool(pids)
+
+
+def _typelessAliveByWindows():
+	"""Fallback when the process list cannot be read: remember one of its windows and test it."""
 	hwnd, pid = _tlWindow
 	if hwnd and _user32.IsWindow(hwnd) and _windowPid(hwnd) == pid:
 		return True
@@ -297,8 +448,23 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self._micOn = False
 		self._altDown = None
 		self._altClean = True
+		# Overlay state sampled just before the tap (Typeless opens the overlay on the key press itself).
+		self._altPre = None
+		self._altShift = False
+		self._altOther = False
+		self._translating = False
+		self._lastSample = (0.0, None)
 		self._tapAnnounce = True
 		self._typelessUp = False
+		self._tlPids = frozenset()
+		self._startedAt = time.time()
+		self._altLastPress = 0.0
+		# Last time a key hook told us about a right-Alt press (used to tell whether a hook missed a tap).
+		self._lastHookPress = 0.0
+		self._rawErrors = 0
+		self._hookThreadId = 0
+		self._llProc = None
+		self._hookReinstalls = 0
 		self._lastTap = 0.0
 		self._recordingSince = 0.0
 		self._recordingCheckAt = 0.0
@@ -316,24 +482,86 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self._caught = False
 		self._startValue = None
 		self._startObj = None
+		# (when, text, tag, already said again) of our latest announcement.
+		self._lastSay = (0.0, "", "", True)
 		try:
 			import inputCore
 			inputCore.decide_handleRawKey.register(self._rawKey)
 			log.info("TypelessAccess: Alt tap hook registered")
 		except Exception:
 			log.debugWarning("Typeless Access: raw key hook unavailable", exc_info=True)
+		if pre_speechCanceled is not None:
+			try:
+				pre_speechCanceled.register(self._onSpeechCanceled)
+			except Exception:
+				log.debugWarning("Typeless Access: speech cancel hook unavailable", exc_info=True)
 		threading.Thread(target=self._watchTypeless, daemon=True).start()
+		threading.Thread(target=self._watchKeyState, daemon=True).start()
+		threading.Thread(target=self._hookThreadMain, daemon=True).start()
+		log.info("TypelessAccess: version %s loaded" % ADDON_VERSION)
 		core.callLater(2000, self._poll)
 
 	def terminate(self):
 		self._running = False
+		try:
+			if self._hookThreadId:
+				_user32.PostThreadMessageW(self._hookThreadId, WM_QUIT, 0, 0)
+		except Exception:
+			pass
 		try:
 			import inputCore
 			inputCore.decide_handleRawKey.unregister(self._rawKey)
 		except Exception:
 			pass
 		self._stopCatcher()
+		if pre_speechCanceled is not None:
+			try:
+				pre_speechCanceled.unregister(self._onSpeechCanceled)
+			except Exception:
+				pass
 		super().terminate()
+
+	# ---------- speaking ----------
+
+	def _unpauseSpeech(self):
+		"""A Shift tap makes NVDA pause speech, which would swallow the translation start message."""
+		try:
+			import speech
+			speech.pauseSpeech(False)
+			log.info("TypelessAccess: speech un-paused before the announcement")
+		except Exception:
+			log.debugWarning("Typeless Access: could not un-pause speech", exc_info=True)
+
+	def _say(self, text, tag, again=False):
+		"""Speak with the highest priority and log it, so the log shows what we asked NVDA to say."""
+		if tag == "start" and self._translating:
+			self._unpauseSpeech()
+		log.info("TypelessAccess: say[%s]%s %r" % (tag, " (again)" if again else "", text[:80]))
+		self._lastSay = (time.time(), text, tag, again)
+		try:
+			if Spri is not None:
+				ui.message(text, speechPriority=Spri.NOW)
+				return
+		except Exception:
+			log.debugWarning("Typeless Access: priority speech failed", exc_info=True)
+		ui.message(text)
+
+	def _onSpeechCanceled(self, *args, **kwargs):
+		"""NVDA cut speech off. If that happened right after one of our announcements, log it
+		and say the announcement once more."""
+		try:
+			when, text, tag, again = self._lastSay
+			age = time.time() - when
+			if not self._running or age > SPEECH_CUT_SECONDS:
+				return
+			log.info("TypelessAccess: NVDA cancelled speech %d ms after say[%s]" % (int(age * 1000), tag))
+			# A start announcement is repeated up to twice: Typeless's overlay opening can cut it off.
+			limit = 2 if tag == "start" else 1
+			if again < limit:
+				self._lastSay = (when, text, tag, again + 1)
+				wx.CallAfter(core.callLater, 250, self._say, text, tag, again + 1)
+		except Exception:
+			pass
 
 	# ---------- Status window ----------
 
@@ -362,21 +590,47 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		"""Keep a cheap flag up to date: is Typeless running? (done off the main thread)"""
 		while self._running:
 			try:
-				up = _typelessAlive()
-				# Typeless closed (an update restarts it): the start/stop state we remember
-				# is no longer true, so forget it.
-				if not up and self._typelessUp:
-					wx.CallAfter(self._onTypelessRestart)
-				self._typelessUp = up
+				self._watchStep()
 			except Exception:
-				pass
+				log.debugWarning("Typeless Access: watcher step failed", exc_info=True)
 			time.sleep(1.0)
+
+	def _watchStep(self):
+		try:
+			pids = _typelessPids()
+		except Exception:
+			pids = None
+		if pids is None:
+			up = _typelessAliveByWindows()
+			pids = self._tlPids if up else frozenset()
+		else:
+			up = bool(pids)
+		old = self._tlPids
+		self._tlPids = pids
+		wasUp = self._typelessUp
+		self._typelessUp = up
+		if up and not wasUp:
+			log.info("TypelessAccess: Typeless found (%d processes), %.1f seconds after the add-on started" % (len(pids), time.time() - self._startedAt))
+			wx.CallAfter(self._onTypelessAppeared)
+		# Typeless closed, or was replaced by a new run (an update restarts it): the start/stop
+		# state we remember is no longer true, so forget it.
+		if (old and not up) or (old and up and old.isdisjoint(pids)):
+			wx.CallAfter(self._onTypelessRestart)
+
+	def _onTypelessAppeared(self):
+		"""Typeless just showed up: look for its Status window again at once."""
+		if not self._running:
+			return
+		self._statusHolder.clear()
+		self._statusHwnd = None
+		self._scheduleRehook()
 
 	def _onTypelessRestart(self):
 		"""Forget the dictation state when Typeless restarts, so the next tap is read as a start."""
 		if not self._running:
 			return
 		log.info("TypelessAccess: Typeless restarted or closed, dictation state reset")
+		self._scheduleRehook()
 		self._micOn = False
 		self._session += 1
 		self._stopCatcher()
@@ -387,25 +641,189 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		Runs on NVDA's keyboard hook thread, so it only notes the time and hands over."""
 		try:
 			isAlt = vkCode == VK_RMENU
+			if isAlt and pressed:
+				self._lastHookPress = time.time()
 			if pressed:
 				if isAlt:
+					pressTime = time.time()
+					if self._altDown is not None and pressTime - self._altLastPress > ALT_STALE_SECONDS:
+						# The release of an earlier press never reached us (NVDA froze, or the key went up
+						# somewhere else). Without this the next tap is swallowed and start/stop flip.
+						log.info("TypelessAccess: forgot a right-Alt press whose release was lost")
+						self._altDown = None
+					self._altLastPress = pressTime
 					if self._altDown is None:
 						self._altDown = time.time()
 						self._altClean = True
+						self._altShift = False
+						self._altOther = False
+						self._altPre = self._sampleOverlay()
 				else:
 					self._altClean = False
+					if self._altDown is not None:
+						if vkCode in SHIFT_KEYS:
+							self._altShift = True
+						else:
+							self._altOther = True
 			elif isAlt:
 				down = self._altDown
 				clean = self._altClean
 				self._altDown = None
 				now = time.time()
+				if (down is not None and self._altShift and not self._altOther
+						and (now - down) < TRANSLATE_HOLD_MAX_SECONDS):
+					wx.CallAfter(self._altShiftTranslate, now, self._altPre)
+					return True
 				if down is not None and clean and (now - down) < TAP_MAX_SECONDS:
-					wx.CallAfter(self._altTap, now)
+					wx.CallAfter(self._altTap, now, self._altPre)
 		except Exception:
-			pass
+			if self._rawErrors < 5:
+				self._rawErrors += 1
+				log.info("TypelessAccess: error in the key hook handler", exc_info=True)
 		return True
 
-	def _altTap(self, eventTime=None):
+	def _watchKeyState(self):
+		"""A second, independent eye on the right Alt key: it asks Windows for the key state
+		a hundred times a second (off the main thread). If NVDA's key hook never reported the
+		tap (another program's hook sits in front of it, or NVDA missed it), this watcher hands the tap
+		over itself, so the add-on keeps working."""
+		down = False
+		pressAt = 0.0
+		pre = None
+		while self._running:
+			try:
+				state = bool(_user32.GetAsyncKeyState(VK_RMENU) & 0x8000)
+				now = time.time()
+				if state and not down:
+					down = True
+					pressAt = now
+					pre = self._sampleOverlay()
+				elif not state and down:
+					down = False
+					held = now - pressAt
+					hookSaw = self._lastHookPress >= pressAt - 0.25
+					shift = bool(_user32.GetAsyncKeyState(0x10) & 0x8000)
+					if not hookSaw and held < TAP_MAX_SECONDS and not shift and self._typelessUp:
+						log.info("TypelessAccess: the key hook missed this tap, handled by the key state watcher")
+						wx.CallAfter(self._altTap, pressAt, pre)
+			except Exception:
+				if self._rawErrors < 5:
+					self._rawErrors += 1
+					log.info("TypelessAccess: error in the key state watcher", exc_info=True)
+			time.sleep(0.01)
+
+	# ---------- our own key hook ----------
+
+	def _hookThreadMain(self):
+		"""Runs the add-on's own keyboard hook on a thread with a message loop. Typeless takes the
+		right-Alt key before NVDA when it starts after NVDA (the hook installed last is called first).
+		So the hook is installed again a few seconds after Typeless appears, which puts it in front."""
+		try:
+			self._hookThreadId = _kernel32.GetCurrentThreadId()
+			proc = _HOOKPROC(self._llCallback)
+			self._llProc = proc
+			msg = wintypes.MSG()
+			_user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)  # creates this thread's message queue
+			module = _kernel32.GetModuleHandleW(None)
+			handle = _user32.SetWindowsHookExW(WH_KEYBOARD_LL, proc, module, 0)
+			log.info("TypelessAccess: own key hook installed (%s)" % ("ok" if handle else "FAILED, error %d" % ctypes.get_last_error()))
+			while self._running:
+				result = _user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
+				if result <= 0:
+					break
+				if msg.message == WM_REHOOK:
+					if handle:
+						_user32.UnhookWindowsHookEx(handle)
+					handle = _user32.SetWindowsHookExW(WH_KEYBOARD_LL, proc, module, 0)
+					self._hookReinstalls += 1
+					log.info("TypelessAccess: own key hook installed again, number %d (%s)" % (self._hookReinstalls, "ok" if handle else "FAILED"))
+			if handle:
+				_user32.UnhookWindowsHookEx(handle)
+		except Exception:
+			log.info("TypelessAccess: own key hook thread failed", exc_info=True)
+
+	def _llCallback(self, nCode, wParam, lParam):
+		"""Called by Windows for every key. Passes it on to the same tap logic NVDA's hook feeds,
+		and always lets the key continue."""
+		try:
+			if nCode == 0 and self._running:
+				kb = ctypes.cast(lParam, ctypes.POINTER(_KBDLLHOOKSTRUCT)).contents
+				if not (kb.flags & LLKHF_INJECTED):
+					pressed = wParam in (WM_KEYDOWN, WM_SYSKEYDOWN)
+					self._rawKey(vkCode=kb.vkCode, scanCode=kb.scanCode, extended=bool(kb.flags & LLKHF_EXTENDED), pressed=pressed)
+		except Exception:
+			pass
+		return _user32.CallNextHookEx(None, nCode, wParam, lParam)
+
+	def _rehook(self):
+		if self._running and self._hookThreadId:
+			_user32.PostThreadMessageW(self._hookThreadId, WM_REHOOK, 0, 0)
+
+	def _scheduleRehook(self):
+		"""Typeless installs its own key hook when it starts: install ours again after it."""
+		for delay in (5000, 15000, 40000, 90000):
+			core.callLater(delay, self._rehook)
+
+	@script(
+		description="Typeless: إعادة تثبيت مراقب المفاتيح الخاص بالإضافة",
+		gesture="kb:NVDA+alt+k",
+		category=CATEGORY,
+	)
+	def script_reinstallKeyHook(self, gesture):
+		self._rehook()
+		ui.message("أعدت تثبيت مراقب المفاتيح")
+
+	def _sampleOverlay(self):
+		"""Overlay state right now, cheap enough for the keyboard hook. Falls back to the last poll sample."""
+		try:
+			hwnd = self._statusHolder.get("hwnd")
+			if hwnd and _user32.IsWindow(hwnd):
+				state = _statusExpanded(self._statusHolder)
+				self._lastSample = (time.time(), state)
+				return state
+		except Exception:
+			pass
+		t, state = self._lastSample
+		if time.time() - t < 2.0:
+			return state
+		return None
+
+	def _altShiftTranslate(self, eventTime, pre):
+		"""Right Alt held with a quick Shift, both released: Typeless starts a translation dictation.
+		The announcement must be immediate (later ones were not heard, like a normal tap's).
+		Windows also uses Alt+Shift to switch the keyboard layout, so a moment later we check
+		that the Typeless overlay really opened and take the announcement back if it did not."""
+		if not self._running or not self._typelessUp:
+			return
+		if self._micOn or pre is True:
+			log.info("TypelessAccess: Alt+Shift ignored (dictation already on, overlay before = %s)" % pre)
+			return
+		self._lastTap = eventTime
+		self._micOn = True
+		self._translating = True
+		self._recordingSince = eventTime
+		log.info("TypelessAccess: Alt+Shift -> translation started (announced at once)")
+		self._onMicChange(True, "بدأت الترجمة")
+		core.callLater(TRANSLATE_CONFIRM_MS + 300, self._confirmTranslate, eventTime)
+
+	def _confirmTranslate(self, eventTime):
+		if not self._running or not self._translating or not self._micOn:
+			return
+		try:
+			state = _statusExpanded(self._statusHolder, force=True)
+		except Exception:
+			state = None
+		if state is True:
+			log.info("TypelessAccess: translation confirmed, the overlay is open")
+			return
+		log.info("TypelessAccess: Alt+Shift did not open the Typeless overlay (%s), announcement withdrawn" % state)
+		self._micOn = False
+		self._translating = False
+		self._session += 1
+		self._stopCatcher()
+		ui.message("لم تبدأ الترجمة")
+
+	def _altTap(self, eventTime=None, pre=None):
 		if not self._running:
 			return
 		if eventTime is None:
@@ -419,7 +837,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			except Exception:
 				pass
 		if not self._typelessUp:
-			log.info("TypelessAccess: right-Alt tap ignored, Typeless is not running")
+			log.info("TypelessAccess: right-Alt tap ignored, Typeless is not running (%.0f seconds after the add-on started)" % (time.time() - self._startedAt))
 			return
 		# Debounce on the time of the key press itself, not on when we got round to handling it.
 		if eventTime - self._lastTap < TAP_DEBOUNCE_SECONDS:
@@ -427,10 +845,22 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			return
 		self._lastTap = eventTime
 		before = self._micOn
+		log.info("TypelessAccess: tap, overlay before the press = %s, add-on state = %s" % (pre, self._micOn))
+		if not self._micOn and eventTime - self._lastOff > OVERLAY_RESYNC_SECONDS:
+			# We think dictation is off, long after the last stop. If the Typeless overlay is open,
+			# a start tap was lost (for example while NVDA froze): this tap is really the stop.
+			try:
+				if pre is True:
+					log.info("TypelessAccess: Typeless overlay was already open before this tap, but the add-on thought dictation was off, so this tap is read as a stop")
+					self._micOn = True
+					self._recordingSince = eventTime - 10.0
+					before = True
+			except Exception:
+				pass
 		if self._micOn and eventTime - self._recordingSince > 2.5:
 			# Typeless may have ended the dictation by itself (its overlay is closed again).
 			try:
-				if _statusExpanded(self._statusHolder) is False:
+				if pre is False:
 					self._micOn = False
 					self._stopCatcher()
 			except Exception:
@@ -461,6 +891,11 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			return
 		try:
 			now = time.time()
+			if self._typelessUp:
+				try:
+					self._lastSample = (now, _statusExpanded(self._statusHolder))
+				except Exception:
+					pass
 			if self._micOn:
 				catcher = self._catcher
 				if catcher is not None:
@@ -480,7 +915,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		"""A long time without a second tap: a long dictation, or we missed the end of it?"""
 		expanded = None
 		try:
-			expanded = _statusExpanded(self._statusHolder)
+			expanded = _statusExpanded(self._statusHolder, force=True)
 		except Exception:
 			pass
 		if expanded is True and now - self._recordingSince < RECORDING_MAX_SECONDS:
@@ -517,20 +952,31 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				return
 		self._startCatcher()
 
-	def _prepareCapture(self, session):
-		"""The slow part of starting: watch the clipboard and remember the field text."""
+	def _prepareCapture(self, session, first=True):
+		"""The slow part of starting: watch the clipboard and remember the field text.
+		When no editable field has the focus yet (the Typeless overlay may hold it for a moment),
+		look once more shortly after."""
 		if not self._running or session != self._session or not self._micOn:
 			return
-		self._startCatcher()
+		if first:
+			self._startCatcher()
 		started = time.time()
 		obj, value = self._focusField()
+		slow = False
 		if value is not None and time.time() - started > SLOW_FIELD_SECONDS:
 			# Reading this field is slow: do not read it again and again after the dictation.
 			log.info("TypelessAccess: focused field is slow to read, field fallback off for this dictation")
 			obj, value = None, None
+			slow = True
 		if session == self._session:
 			self._startObj = obj
 			self._startValue = value
+			if value is None and not slow:
+				if first:
+					log.info("TypelessAccess: no readable editable field at the start, looking again shortly")
+					core.callLater(400, self._prepareCapture, session, False)
+				else:
+					log.info("TypelessAccess: no readable editable field in focus, field fallback off for this dictation")
 
 	def _focusField(self):
 		"""The focused editable field and its whole text, or (None, None)."""
@@ -549,6 +995,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		old = self._startValue
 		startObj = self._startObj
 		if old is None or startObj is None:
+			if attempt == 0:
+				log.info("TypelessAccess: field fallback unavailable (no field text was saved at the start)")
 			return
 		obj, new = self._focusField()
 		try:
@@ -557,17 +1005,21 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			same = False
 		if not same or new is None:
 			# The focus moved to another place: comparing the two texts would mean nothing.
+			log.info("TypelessAccess: field fallback stopped (focus moved or field not readable), check %d" % (attempt + 1))
 			return
 		added = _addedText(old, new) if new != old else ""
 		if not added:
 			if attempt < len(FALLBACK_DELAYS) - 1:
 				core.callLater(FALLBACK_DELAYS[attempt + 1], self._fieldFallback, session, attempt + 1)
+			else:
+				log.info("TypelessAccess: no new text found in the field after %d checks, nothing was read" % len(FALLBACK_DELAYS))
 			return
+		log.info("TypelessAccess: new field text found (%d characters, check %d)" % (len(added), attempt + 1))
 		self._caught = True
 		self._lastText = added
 		self._stopCatcher()
 		if self._autoRead:
-			ui.message(added)
+			self._say(added, "text-field")
 
 	def _onCaughtText(self, catcher, text):
 		if not self._running:
@@ -575,12 +1027,22 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		if catcher is self._catcher:
 			self._catcher = None
 			self._caught = True
+		now = time.time()
+		if self._micOn and now - self._lastOff > LATE_TEXT_SECONDS:
+			# Typeless pastes the text only when a dictation ends, so text arriving while we think
+			# dictation is running means we are out of step (a tap was lost): reset to "stopped".
+			log.info("TypelessAccess: dictated text arrived while the add-on thought dictation was running, state reset to stopped")
+			self._micOn = False
+			self._lastOff = now
+			self._caught = True
 		# (Text from an older watcher is still worth reading, but it does not settle this dictation.)
 		self._lastText = text
 		if self._autoRead:
-			ui.message(text)
+			self._say(text, "text-clipboard")
+		else:
+			log.info("TypelessAccess: text caught but automatic reading is off")
 
-	def _onMicChange(self, on):
+	def _onMicChange(self, on, startText="بدأ الإملاء"):
 		announce = self._tapAnnounce
 		if on:
 			self._session += 1
@@ -592,12 +1054,21 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			self._recordingCheckAt = time.time() + RECORDING_CHECK_SECONDS
 			if announce:
 				tones.beep(880, 70)
-				ui.message("بدأ الإملاء")
+				log.info("TypelessAccess: start tones played")
+				if self._translating:
+					# A second, higher tone marks translation, in case the speech is cut off.
+					tones.beep(1175, 70)
+				self._say(startText, "start")
+			else:
+				log.info("TypelessAccess: start announcement is off (NVDA+Alt+A)")
 			core.callLater(60, self._prepareCapture, self._session)
 		else:
 			if announce:
 				tones.beep(440, 70)
-				ui.message("توقف")
+				self._say("توقفت الترجمة" if self._translating else "توقف", "stop")
+			else:
+				log.info("TypelessAccess: stop announcement is off (NVDA+Alt+A)")
+			self._translating = False
 			self._lastOff = time.time()
 			self._ensureCatcher()
 			core.callLater(FALLBACK_DELAYS[0], self._fieldFallback, self._session, 0)
@@ -640,6 +1111,10 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		spoken = []
 		for t in ripe:
 			if t in KNOWN:
+				if t == "Thinking" and self._caught:
+					# The dictated text was already read: saying "processing" now is out of order.
+					log.info("TypelessAccess: processing message skipped, the text was already read")
+					continue
 				if KNOWN[t]:
 					spoken.append(KNOWN[t])
 				continue
