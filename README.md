@@ -2,7 +2,7 @@
 
 An NVDA add-on that makes the Typeless voice dictation app on Windows easier to use for blind NVDA users.
 
-Experimental. Tested with Typeless 2.11. Spoken messages are in Arabic.
+Tested with Typeless 2.13. Spoken messages are in Arabic.
 
 ## Features
 - Announces when dictation starts and stops, with a short tone. It follows the quick tap of the right Alt key, the Typeless dictation key.
@@ -20,6 +20,7 @@ Experimental. Tested with Typeless 2.11. Spoken messages are in Arabic.
 - NVDA+Alt+R: toggle automatic reading of the dictated text
 - NVDA+Alt+A: toggle the start and stop announcements (the text is still read)
 - NVDA+Alt+9: read your stats and streaks without opening the app
+- NVDA+Alt+K: install the add-on's key watcher again (a rarely needed repair, see below)
 
 ## Shortcuts, inside the Typeless window
 - NVDA+Alt+E: list of all controls
@@ -35,6 +36,17 @@ Download the .nvda-addon file from the Releases page, open it, confirm, and rest
 
 ## The dictation key
 The add-on knows that dictation started or stopped from a quick tap of the right Alt key, so keep right Alt as the Typeless dictation key. Left Alt is ignored. Holding the key down, or pressing it together with another key, is not counted as a tap.
+
+## Privacy and the key watcher
+The add-on only watches for the quick tap of the right Alt key and the Alt+Shift combination used for translation. It does not record, store or send what you type. It keeps a small keyboard hook of its own, installed a few seconds after Typeless starts, because Typeless can otherwise take the right Alt key before NVDA sees it when Typeless starts after NVDA. If the dictation announcements ever stop, press NVDA+Alt+K to install the watcher again.
+
+## What's new in 1.0.0
+- Works right after the computer starts, without restarting NVDA. Typeless is now found from the process list, so the add-on no longer waits for a Typeless window to exist.
+- Fixes the case where Typeless, starting after NVDA, took the right Alt key so the add-on never heard the tap.
+- Keeps start and stop announcements in step, even after NVDA freezes for a moment and a key release is lost.
+- Typeless restarts and updates are noticed, and the add-on carries on without restarting NVDA.
+- Lighter on NVDA: the search for the Typeless Status window now backs off while the window does not exist.
+- Tested with Typeless 2.13.
 
 ## Changing the Typeless dictation key
 That key belongs to Typeless. In Typeless Settings, under Keyboard shortcuts, activate the shortcut beside Dictate and press the key you want, for example Right Alt.
