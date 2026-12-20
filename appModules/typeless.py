@@ -429,13 +429,41 @@ CHART_ARROWS = [
 ]
 
 
+_chartPage = {}
+
+
+def _pageHasChart(root):
+	"""Is the activity chart on the page now? It sits on the Home page with the stats, so look for
+	a stats label. Cached for a few seconds per window, because walking the page is slow."""
+	try:
+		hwnd = root.windowHandle
+	except Exception:
+		hwnd = None
+	now = time.time()
+	hit = _chartPage.get(hwnd)
+	if hit is not None and 0 <= now - hit[1] < 5.0:
+		return hit[0]
+	labels = set(en for en, ar in STAT_LABELS)
+	try:
+		found = any(t in labels for t, o in _allTexts(root))
+	except Exception:
+		found = False
+	if len(_chartPage) > 20:
+		_chartPage.clear()
+	_chartPage[hwnd] = (found, now)
+	return found
+
+
 def _chartArrow(obj, root):
-	"""The two tiny arrows under the activity chart: left = previous, right = next."""
+	"""The two tiny arrows under the activity chart: left = previous, right = next.
+	Only on the page that shows the chart: other small unnamed icons are not chart arrows."""
 	try:
 		l, t, w, h = obj.location
 	except Exception:
 		return None
 	if not (0 < w <= 16 and 0 < h <= 16 and abs(w - h) <= 3):
+		return None
+	if not _pageHasChart(root):
 		return None
 	center = None
 	try:
@@ -497,6 +525,25 @@ def _iconCacheKey(obj):
 	return (hwnd, "loc", tuple(loc)), False
 
 
+def _looksLikeSidebarRow(buttons, root):
+	"""Four unnamed icons are the sidebar ones only if they sit on one row in the left part of the
+	window (the sidebar), not, say, the icons of a row in the History page."""
+	try:
+		tops = [o.location[1] for o in buttons]
+		if max(tops) - min(tops) > 8:
+			return False
+		if root is None:
+			root = _rootFor(buttons[0])
+		rl, rt, rw, rh = root.location
+		if rw <= 0:
+			return True
+		right = max(o.location[0] + o.location[2] for o in buttons)
+		return right <= rl + rw * 0.4
+	except Exception:
+		# Without a window size to compare with, keep the earlier behaviour.
+		return True
+
+
 def _sidebarIcon(obj, root=None):
 	"""For the unnamed icons beside the Help button: returns (key, label) or None."""
 	cacheKey, lasting = _iconCacheKey(obj)
@@ -528,7 +575,7 @@ def _sidebarIcon(obj, root=None):
 				if s == obj and i < len(SIDEBAR_ICONS):
 					result = SIDEBAR_ICONS[i]
 					break
-		elif len(siblings) == 4 and all(o.location and o.location[2] <= 100 for o in siblings):
+		elif len(siblings) == 4 and all(o.location and o.location[2] <= 100 for o in siblings) and _looksLikeSidebarRow(siblings, root):
 			# Typeless 2.11: the Help button has no name any more, so there are 4 unnamed icons.
 			siblings.sort(key=lambda o: o.location[0])
 			icons = SIDEBAR_ICONS + [HELP_ICON]
