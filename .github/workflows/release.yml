@@ -17,6 +17,11 @@ jobs:
       - name: Build the add-on package
         run: |
           VERSION="${TAG#v}"
+          MANIFEST_VERSION="$(sed -n 's/^version *= *//p' manifest.ini | tr -d '\r')"
+          if [ "$VERSION" != "$MANIFEST_VERSION" ]; then
+            echo "The tag says $VERSION but manifest.ini says $MANIFEST_VERSION" >&2
+            exit 1
+          fi
           zip -qr "typelessAccess-${VERSION}.nvda-addon" manifest.ini appModules globalPlugins doc LICENSE -x "*/__pycache__/*"
         env:
           TAG: ${{ github.event.release.tag_name }}

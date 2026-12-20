@@ -42,7 +42,7 @@ except Exception:
 	pre_speechCanceled = None
 
 CATEGORY = "Typeless"
-ADDON_VERSION = "1.0.0"
+ADDON_VERSION = "1.0.1"
 POLL_MS = 300
 OBJID_CLIENT = -4
 AFTER_STOP_SECONDS = 30
@@ -57,7 +57,8 @@ TAP_DEBOUNCE_SECONDS = 0.35
 RECORDING_CHECK_SECONDS = 180
 RECORDING_MAX_SECONDS = 1800
 # How long the clipboard is watched for the dictated text after dictation stops.
-CAPTURE_SECONDS = 90
+# Kept short: anything the user copies in this window would be taken for the dictated text.
+CAPTURE_SECONDS = 30
 # The focused field is compared again after these delays (ms) when the clipboard showed nothing.
 FALLBACK_DELAYS = (1800, 2500, 4000, 6000)
 # Reading the whole field is skipped when it proved slow (very large documents).
@@ -130,6 +131,10 @@ WM_KEYDOWN = 0x0100
 WM_SYSKEYDOWN = 0x0104
 WM_QUIT = 0x0012
 WM_REHOOK = 0x8001  # WM_APP + 1: asks the hook thread to install the hook again
+WM_UNHOOK = 0x8002  # WM_APP + 2: asks the hook thread to remove the hook (Typeless closed)
+# If the key state watcher sees a tap that no hook reported, Windows may have removed our hook
+# (it does so silently when a hook answers too slowly): install it again, at most this often.
+AUTO_REHOOK_SECONDS = 10.0
 LLKHF_EXTENDED = 0x01
 LLKHF_INJECTED = 0x10
 _LRESULT = ctypes.c_ssize_t
@@ -205,7 +210,7 @@ def _typelessPids():
 		entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
 		ok = _kernel32.Process32FirstW(snap, ctypes.byref(entry))
 		while ok:
-			if entry.szExeFile.lower().startswith("typeless"):
+			if entry.szExeFile.lower() == "typeless.exe":
 				pids.add(entry.th32ProcessID)
 			ok = _kernel32.Process32NextW(snap, ctypes.byref(entry))
 	finally:
@@ -311,7 +316,7 @@ def _pidIsTypeless(pid):
 		name = appModuleHandler.getAppNameFromProcessID(pid)
 	except Exception:
 		name = ""
-	ok = bool(name) and name.lower().startswith("typeless")
+	ok = bool(name) and name.lower() == "typeless"
 	if len(_pidCache) > 2000:
 		_pidCache.clear()
 	_pidCache[pid] = (ok, now)
@@ -465,6 +470,9 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self._hookThreadId = 0
 		self._llProc = None
 		self._hookReinstalls = 0
+		self._lastAutoRehook = 0.0
+		# The focused field that proved slow to read: not read again while it keeps the focus.
+		self._slowField = None
 		self._lastTap = 0.0
 		self._recordingSince = 0.0
 		self._recordingCheckAt = 0.0
@@ -614,7 +622,9 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			wx.CallAfter(self._onTypelessAppeared)
 		# Typeless closed, or was replaced by a new run (an update restarts it): the start/stop
 		# state we remember is no longer true, so forget it.
-		if (old and not up) or (old and up and old.isdisjoint(pids)):
+		if old and not up:
+			wx.CallAfter(self._onTypelessClosed)
+		elif old and up and old.isdisjoint(pids):
 			wx.CallAfter(self._onTypelessRestart)
 
 	def _onTypelessAppeared(self):
@@ -623,17 +633,34 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			return
 		self._statusHolder.clear()
 		self._statusHwnd = None
+		# Our key hook is only installed while Typeless runs: install it now, and again later
+		# so that it stays in front of the hook Typeless installs while it starts.
+		self._rehook()
 		self._scheduleRehook()
 
-	def _onTypelessRestart(self):
-		"""Forget the dictation state when Typeless restarts, so the next tap is read as a start."""
-		if not self._running:
-			return
-		log.info("TypelessAccess: Typeless restarted or closed, dictation state reset")
-		self._scheduleRehook()
+	def _resetDictation(self):
+		"""Forget the dictation state, so the next tap is read as a start."""
 		self._micOn = False
+		self._translating = False
 		self._session += 1
 		self._stopCatcher()
+
+	def _onTypelessRestart(self):
+		"""Typeless was replaced by a new run (an update restarts it)."""
+		if not self._running:
+			return
+		log.info("TypelessAccess: Typeless restarted, dictation state reset")
+		self._scheduleRehook()
+		self._resetDictation()
+
+	def _onTypelessClosed(self):
+		"""Typeless closed: forget the dictation state and remove our key hook,
+		so that keys typed in other programs do not pass through the add-on."""
+		if not self._running:
+			return
+		log.info("TypelessAccess: Typeless closed, dictation state reset, key hook removed")
+		self._resetDictation()
+		self._unhook()
 
 	def _rawKey(self, vkCode=None, scanCode=None, extended=None, pressed=None, **kw):
 		"""Typeless 2.11 starts and stops dictation with a quick tap of the right Alt key
@@ -706,11 +733,17 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 					if not hookSaw and held < TAP_MAX_SECONDS and not shift and self._typelessUp:
 						log.info("TypelessAccess: the key hook missed this tap, handled by the key state watcher")
 						wx.CallAfter(self._altTap, pressAt, pre)
+						# Windows may have removed our hook without telling us: put it back.
+						if now - self._lastAutoRehook > AUTO_REHOOK_SECONDS:
+							self._lastAutoRehook = now
+							log.info("TypelessAccess: installing the key hook again on its own")
+							self._rehook()
 			except Exception:
 				if self._rawErrors < 5:
 					self._rawErrors += 1
 					log.info("TypelessAccess: error in the key state watcher", exc_info=True)
-			time.sleep(0.01)
+			# While Typeless is not running there is no tap to catch: look far less often.
+			time.sleep(0.01 if (self._typelessUp or down) else 0.25)
 
 	# ---------- our own key hook ----------
 
@@ -719,14 +752,18 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		right-Alt key before NVDA when it starts after NVDA (the hook installed last is called first).
 		So the hook is installed again a few seconds after Typeless appears, which puts it in front."""
 		try:
-			self._hookThreadId = _kernel32.GetCurrentThreadId()
 			proc = _HOOKPROC(self._llCallback)
 			self._llProc = proc
 			msg = wintypes.MSG()
 			_user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)  # creates this thread's message queue
+			# Only now can other threads post to this thread.
+			self._hookThreadId = _kernel32.GetCurrentThreadId()
 			module = _kernel32.GetModuleHandleW(None)
-			handle = _user32.SetWindowsHookExW(WH_KEYBOARD_LL, proc, module, 0)
-			log.info("TypelessAccess: own key hook installed (%s)" % ("ok" if handle else "FAILED, error %d" % ctypes.get_last_error()))
+			# The hook is installed when Typeless is found (WM_REHOOK), and removed when it closes.
+			handle = None
+			if self._typelessUp:
+				handle = _user32.SetWindowsHookExW(WH_KEYBOARD_LL, proc, module, 0)
+				log.info("TypelessAccess: own key hook installed (%s)" % ("ok" if handle else "FAILED, error %d" % ctypes.get_last_error()))
 			while self._running:
 				result = _user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
 				if result <= 0:
@@ -737,6 +774,11 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 					handle = _user32.SetWindowsHookExW(WH_KEYBOARD_LL, proc, module, 0)
 					self._hookReinstalls += 1
 					log.info("TypelessAccess: own key hook installed again, number %d (%s)" % (self._hookReinstalls, "ok" if handle else "FAILED"))
+				elif msg.message == WM_UNHOOK:
+					if handle:
+						_user32.UnhookWindowsHookEx(handle)
+						handle = None
+						log.info("TypelessAccess: own key hook removed")
 			if handle:
 				_user32.UnhookWindowsHookEx(handle)
 		except Exception:
@@ -759,10 +801,19 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		if self._running and self._hookThreadId:
 			_user32.PostThreadMessageW(self._hookThreadId, WM_REHOOK, 0, 0)
 
+	def _unhook(self):
+		if self._running and self._hookThreadId:
+			_user32.PostThreadMessageW(self._hookThreadId, WM_UNHOOK, 0, 0)
+
 	def _scheduleRehook(self):
 		"""Typeless installs its own key hook when it starts: install ours again after it."""
 		for delay in (5000, 15000, 40000, 90000):
-			core.callLater(delay, self._rehook)
+			core.callLater(delay, self._delayedRehook)
+
+	def _delayedRehook(self):
+		# Typeless may have closed in the meantime: then the hook stays off.
+		if self._typelessUp:
+			self._rehook()
 
 	@script(
 		description="Typeless: إعادة تثبيت مراقب المفاتيح الخاص بالإضافة",
@@ -862,6 +913,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			try:
 				if pre is False:
 					self._micOn = False
+					self._translating = False
 					self._stopCatcher()
 			except Exception:
 				pass
@@ -925,6 +977,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		# The dictation ended without us seeing it. Forget it quietly: there is nothing to announce.
 		log.info("TypelessAccess: no second tap, dictation state reset")
 		self._micOn = False
+		self._translating = False
 		self._stopCatcher()
 
 	# ---------- catching the dictated text ----------
@@ -948,6 +1001,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		catcher = self._catcher
 		if catcher is not None and catcher.is_alive() and not catcher.stopFlag:
 			catcher.deadline = time.time() + CAPTURE_SECONDS
+			# The thread may have ended just before the new deadline was set.
 			if catcher.is_alive():
 				return
 		self._startCatcher()
@@ -960,14 +1014,27 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			return
 		if first:
 			self._startCatcher()
-		started = time.time()
-		obj, value = self._focusField()
 		slow = False
-		if value is not None and time.time() - started > SLOW_FIELD_SECONDS:
-			# Reading this field is slow: do not read it again and again after the dictation.
-			log.info("TypelessAccess: focused field is slow to read, field fallback off for this dictation")
+		try:
+			focus = api.getFocusObject()
+			knownSlow = self._slowField is not None and focus == self._slowField
+		except Exception:
+			knownSlow = False
+		if knownSlow:
+			# This field was slow to read before (a very large document): reading it again would
+			# freeze NVDA at the start of every dictation.
+			log.info("TypelessAccess: focused field is known to be slow, field fallback off")
 			obj, value = None, None
 			slow = True
+		else:
+			started = time.time()
+			obj, value = self._focusField()
+			if value is not None and time.time() - started > SLOW_FIELD_SECONDS:
+				# Reading this field is slow: remember it, so it is not read again while it has the focus.
+				log.info("TypelessAccess: focused field is slow to read, field fallback off while it has the focus")
+				self._slowField = obj
+				obj, value = None, None
+				slow = True
 		if session == self._session:
 			self._startObj = obj
 			self._startValue = value
@@ -1029,10 +1096,23 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			self._caught = True
 		now = time.time()
 		if self._micOn and now - self._lastOff > LATE_TEXT_SECONDS:
+			try:
+				overlayOpen = _statusExpanded(self._statusHolder, force=True)
+			except Exception:
+				overlayOpen = None
+			if overlayOpen is True:
+				# Typeless is still recording, so this text did not come from Typeless:
+				# the user copied something. Do not read it, and keep watching for the dictation.
+				log.info("TypelessAccess: clipboard changed during the dictation (a copy by the user), ignored")
+				if catcher is self._catcher or self._catcher is None:
+					self._caught = False
+					self._startCatcher()
+				return
 			# Typeless pastes the text only when a dictation ends, so text arriving while we think
 			# dictation is running means we are out of step (a tap was lost): reset to "stopped".
 			log.info("TypelessAccess: dictated text arrived while the add-on thought dictation was running, state reset to stopped")
 			self._micOn = False
+			self._translating = False
 			self._lastOff = now
 			self._caught = True
 		# (Text from an older watcher is still worth reading, but it does not settle this dictation.)

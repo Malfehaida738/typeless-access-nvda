@@ -40,6 +40,14 @@ The add-on knows that dictation started or stopped from a quick tap of the right
 ## Privacy and the key watcher
 The add-on only watches for the quick tap of the right Alt key and the Alt+Shift combination used for translation. It does not record, store or send what you type. It keeps a small keyboard hook of its own, installed a few seconds after Typeless starts, because Typeless can otherwise take the right Alt key before NVDA sees it when Typeless starts after NVDA. If the dictation announcements ever stop, press NVDA+Alt+K to install the watcher again.
 
+## What's new in 1.0.1
+- Copying something while you dictate no longer confuses the start and stop announcements, and it is not read as the dictated text. The clipboard is now watched for 30 seconds after dictation stops instead of 90.
+- After a translation that ended on its own, the next normal dictation is no longer announced as a translation.
+- NVDA no longer freezes at the start of every dictation in a very large document: a field that was slow to read is not read again while it has the focus.
+- The Help button in the Add-on Store now opens the add-on's help.
+- Small icons on other pages are no longer named as the activity chart arrows, and a row of four icons outside the sidebar is no longer named Account, Contact us, Settings and Help.
+- The key watcher is installed only while Typeless runs, and it is installed again by itself if Windows removes it. Lighter on the computer while Typeless is closed.
+
 ## What's new in 1.0.0
 - Works right after the computer starts, without restarting NVDA. Typeless is now found from the process list, so the add-on no longer waits for a Typeless window to exist.
 - Fixes the case where Typeless, starting after NVDA, took the right Alt key so the add-on never heard the tap.
