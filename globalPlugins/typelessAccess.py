@@ -42,16 +42,22 @@ except Exception:
 	pre_speechCanceled = None
 
 CATEGORY = "Typeless"
-ADDON_VERSION = "1.0.1"
+ADDON_VERSION = "1.0.12"
 POLL_MS = 300
 OBJID_CLIENT = -4
 AFTER_STOP_SECONDS = 30
 RIPE_POLLS = 3
 VK_RMENU = 0xA5  # the right Alt key
 SHIFT_KEYS = (0x10, 0xA0, 0xA1)
+VK_SPACE = 0x20
 TRANSLATE_HOLD_MAX_SECONDS = 6.0
+# Text this soon after a "start" said over an already open overlay is the result of a dictation that
+# this tap ended: read it, keep it for NVDA+Alt+C, and put start and stop back in step.
+SWAPPED_TEXT_SECONDS = 6.0
 TRANSLATE_CONFIRM_MS = 700
 TAP_MAX_SECONDS = 1.0
+# Typeless found later than this after the add-on loaded has started after NVDA.
+OWN_HOOK_AFTER_SECONDS = 3.0
 TAP_DEBOUNCE_SECONDS = 0.35
 # After this long without a second tap, ask the Typeless overlay whether it is still recording.
 RECORDING_CHECK_SECONDS = 180
@@ -79,6 +85,17 @@ LATE_TEXT_SECONDS = 4.0
 # If the Typeless overlay is open this long after our last "stop" while we think dictation is off,
 # the next tap is read as a stop (we lost the start tap).
 OVERLAY_RESYNC_SECONDS = 60.0
+# A translation or an answer takes longer to arrive than a dictation, with the Typeless overlay still
+# open. Another right-Alt tap in that time is the same stop again: it does not start a dictation.
+RESULT_WAIT_SECONDS = 8.0
+# What a recording is for: plain dictation, translation (right Alt + Shift), or a spoken request to
+# Typeless (Ask anything, right Alt + Space). All three are ended with a tap of right Alt.
+DICTATE, TRANSLATE, ASK = "dictate", "translate", "ask"
+START_TEXTS = {DICTATE: "بدأ الإملاء", TRANSLATE: "بدأت الترجمة", ASK: "اسأل Typeless"}
+STOP_TEXTS = {DICTATE: "توقف", TRANSLATE: "توقفت الترجمة", ASK: "انتهى السؤال"}
+MODE_TEXTS = {TRANSLATE: "Translating", ASK: "Ask anything"}
+INSTEAD_TEXTS = {TRANSLATE: "بدأ الإملاء بدل الترجمة", ASK: "بدأ الإملاء بدل السؤال"}
+FAILED_TEXTS = {DICTATE: "لم يبدأ الإملاء", TRANSLATE: "لم تبدأ الترجمة", ASK: "لم يبدأ السؤال"}
 
 # Words Typeless shows that we translate instead of reading as is.
 KNOWN = {
@@ -456,8 +473,21 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		# Overlay state sampled just before the tap (Typeless opens the overlay on the key press itself).
 		self._altPre = None
 		self._altShift = False
+		self._altShiftKey = None
+		self._altSpace = False
+		self._altPressedAt = 0.0
+		# Our last "start" came while the overlay was already open: it may really have been a stop.
+		self._doubtfulStart = False
+		self._comboGap = 0.0  # Shift or Space came this long after right Alt (0: Shift was down first)
+		self._altHeld = 0.0  # how long the last right-Alt press lasted
+		self._correctedAt = 0.0  # when "stopped" was taken back because Typeless was still listening
+		# What the regular checks see: when the last one ran, and since when the overlay has been open.
+		self._pollAt = 0.0
+		self._overlayOpenAt = None
+		# The translation or question that stopped last, while its result has not arrived yet.
+		self._pendingKind = None
 		self._altOther = False
-		self._translating = False
+		self._kind = DICTATE
 		self._lastSample = (0.0, None)
 		self._tapAnnounce = True
 		self._typelessUp = False
@@ -470,6 +500,10 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self._hookThreadId = 0
 		self._llProc = None
 		self._hookReinstalls = 0
+		# Our own hook stands between the keyboard and Typeless, and Typeless was seen to miss the Shift
+		# or Space of right Alt+Shift and right Alt+Space. So it is used only when NVDA's hook cannot see
+		# the right Alt key: when Typeless started after NVDA, or when a tap was missed.
+		self._ownHookWanted = False
 		self._lastAutoRehook = 0.0
 		# The focused field that proved slow to read: not read again while it keeps the focus.
 		self._slowField = None
@@ -492,6 +526,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self._startObj = None
 		# (when, text, tag, already said again) of our latest announcement.
 		self._lastSay = (0.0, "", "", True)
+		# A repeat of it is already on its way (NVDA often cancels speech twice in a row).
+		self._repeatPending = False
 		try:
 			import inputCore
 			inputCore.decide_handleRawKey.register(self._rawKey)
@@ -542,10 +578,11 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
 	def _say(self, text, tag, again=False):
 		"""Speak with the highest priority and log it, so the log shows what we asked NVDA to say."""
-		if tag == "start" and self._translating:
+		if tag == "start" and self._kind == TRANSLATE:
 			self._unpauseSpeech()
 		log.info("TypelessAccess: say[%s]%s %r" % (tag, " (again)" if again else "", text[:80]))
 		self._lastSay = (time.time(), text, tag, again)
+		self._repeatPending = False
 		try:
 			if Spri is not None:
 				ui.message(text, speechPriority=Spri.NOW)
@@ -565,11 +602,16 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			log.info("TypelessAccess: NVDA cancelled speech %d ms after say[%s]" % (int(age * 1000), tag))
 			# A start announcement is repeated up to twice: Typeless's overlay opening can cut it off.
 			limit = 2 if tag == "start" else 1
-			if again < limit:
-				self._lastSay = (when, text, tag, again + 1)
-				wx.CallAfter(core.callLater, 250, self._say, text, tag, again + 1)
+			if again < limit and not self._repeatPending:
+				self._repeatPending = True
+				wx.CallAfter(core.callLater, 250, self._repeat, when, text, tag, again + 1)
 		except Exception:
 			pass
+
+	def _repeat(self, when, text, tag, again):
+		"""Say a cut-off announcement again, unless a newer one has been said since."""
+		if self._running and self._lastSay[0] == when:
+			self._say(text, tag, again)
 
 	# ---------- Status window ----------
 
@@ -619,6 +661,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self._typelessUp = up
 		if up and not wasUp:
 			log.info("TypelessAccess: Typeless found (%d processes), %.1f seconds after the add-on started" % (len(pids), time.time() - self._startedAt))
+			if time.time() - self._startedAt > OWN_HOOK_AFTER_SECONDS:
+				self._ownHookWanted = True
 			wx.CallAfter(self._onTypelessAppeared)
 		# Typeless closed, or was replaced by a new run (an update restarts it): the start/stop
 		# state we remember is no longer true, so forget it.
@@ -635,13 +679,16 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self._statusHwnd = None
 		# Our key hook is only installed while Typeless runs: install it now, and again later
 		# so that it stays in front of the hook Typeless installs while it starts.
-		self._rehook()
-		self._scheduleRehook()
+		if self._ownHookWanted:
+			self._rehook()
+			self._scheduleRehook()
+		else:
+			log.info("TypelessAccess: Typeless was running before NVDA, own key hook not needed")
 
 	def _resetDictation(self):
 		"""Forget the dictation state, so the next tap is read as a start."""
 		self._micOn = False
-		self._translating = False
+		self._kind = DICTATE
 		self._session += 1
 		self._stopCatcher()
 
@@ -650,6 +697,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		if not self._running:
 			return
 		log.info("TypelessAccess: Typeless restarted, dictation state reset")
+		self._ownHookWanted = True
 		self._scheduleRehook()
 		self._resetDictation()
 
@@ -683,23 +731,40 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 						self._altDown = time.time()
 						self._altClean = True
 						self._altShift = False
+						self._altSpace = False
 						self._altOther = False
+						# Shift can also be held down first, and right Alt pressed after it.
+						for key in (0xA1, 0xA0):
+							if _user32.GetAsyncKeyState(key) & 0x8000:
+								self._altShift = True
+								self._altShiftKey = key
+								self._altClean = False
+								self._comboGap = 0.0
+								break
 						self._altPre = self._sampleOverlay()
 				else:
 					self._altClean = False
 					if self._altDown is not None:
+						if vkCode in SHIFT_KEYS + (VK_SPACE,) and not self._altShift and not self._altSpace:
+							self._comboGap = time.time() - self._altDown
 						if vkCode in SHIFT_KEYS:
 							self._altShift = True
+							self._altShiftKey = vkCode
+						elif vkCode == VK_SPACE:
+							self._altSpace = True
 						else:
 							self._altOther = True
 			elif isAlt:
 				down = self._altDown
 				clean = self._altClean
 				self._altDown = None
+				if down is not None:
+					self._altPressedAt = down
+					self._altHeld = time.time() - down
 				now = time.time()
-				if (down is not None and self._altShift and not self._altOther
+				if (down is not None and self._altShift != self._altSpace and not self._altOther
 						and (now - down) < TRANSLATE_HOLD_MAX_SECONDS):
-					wx.CallAfter(self._altShiftTranslate, now, self._altPre)
+					wx.CallAfter(self._comboStart, TRANSLATE if self._altShift else ASK, now, self._altPre)
 					return True
 				if down is not None and clean and (now - down) < TAP_MAX_SECONDS:
 					wx.CallAfter(self._altTap, now, self._altPre)
@@ -717,6 +782,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		down = False
 		pressAt = 0.0
 		pre = None
+		space = False
 		while self._running:
 			try:
 				state = bool(_user32.GetAsyncKeyState(VK_RMENU) & 0x8000)
@@ -725,6 +791,9 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 					down = True
 					pressAt = now
 					pre = self._sampleOverlay()
+					space = False
+				if state and _user32.GetAsyncKeyState(VK_SPACE) & 0x8000:
+					space = True
 				elif not state and down:
 					down = False
 					held = now - pressAt
@@ -732,11 +801,15 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 					shift = bool(_user32.GetAsyncKeyState(0x10) & 0x8000)
 					if not hookSaw and held < TAP_MAX_SECONDS and not shift and self._typelessUp:
 						log.info("TypelessAccess: the key hook missed this tap, handled by the key state watcher")
-						wx.CallAfter(self._altTap, pressAt, pre)
+						if space:
+							wx.CallAfter(self._comboStart, ASK, pressAt, pre)
+						else:
+							wx.CallAfter(self._altTap, pressAt, pre)
 						# Windows may have removed our hook without telling us: put it back.
 						if now - self._lastAutoRehook > AUTO_REHOOK_SECONDS:
 							self._lastAutoRehook = now
 							log.info("TypelessAccess: installing the key hook again on its own")
+							self._ownHookWanted = True
 							self._rehook()
 			except Exception:
 				if self._rawErrors < 5:
@@ -761,7 +834,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			module = _kernel32.GetModuleHandleW(None)
 			# The hook is installed when Typeless is found (WM_REHOOK), and removed when it closes.
 			handle = None
-			if self._typelessUp:
+			if self._typelessUp and self._ownHookWanted:
 				handle = _user32.SetWindowsHookExW(WH_KEYBOARD_LL, proc, module, 0)
 				log.info("TypelessAccess: own key hook installed (%s)" % ("ok" if handle else "FAILED, error %d" % ctypes.get_last_error()))
 			while self._running:
@@ -812,17 +885,22 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
 	def _delayedRehook(self):
 		# Typeless may have closed in the meantime: then the hook stays off.
-		if self._typelessUp:
+		if self._typelessUp and self._ownHookWanted:
 			self._rehook()
 
 	@script(
-		description="Typeless: إعادة تثبيت مراقب المفاتيح الخاص بالإضافة",
+		description="Typeless: تشغيل أو إيقاف مراقب المفاتيح الإضافي",
 		gesture="kb:NVDA+alt+k",
 		category=CATEGORY,
 	)
 	def script_reinstallKeyHook(self, gesture):
-		self._rehook()
-		ui.message("أعدت تثبيت مراقب المفاتيح")
+		self._ownHookWanted = not self._ownHookWanted
+		if self._ownHookWanted:
+			self._rehook()
+			ui.message("مراقب المفاتيح الإضافي مفعل")
+		else:
+			self._unhook()
+			ui.message("مراقب المفاتيح الإضافي متوقف")
 
 	def _sampleOverlay(self):
 		"""Overlay state right now, cheap enough for the keyboard hook. Falls back to the last poll sample."""
@@ -839,40 +917,156 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			return state
 		return None
 
-	def _altShiftTranslate(self, eventTime, pre):
-		"""Right Alt held with a quick Shift, both released: Typeless starts a translation dictation.
+	def _comboStart(self, kind, eventTime, pre):
+		"""Right Alt held with a quick Shift or Space, both released: Typeless starts a translation
+		or listens to a request (Ask anything).
 		The announcement must be immediate (later ones were not heard, like a normal tap's).
 		Windows also uses Alt+Shift to switch the keyboard layout, so a moment later we check
 		that the Typeless overlay really opened and take the announcement back if it did not."""
 		if not self._running or not self._typelessUp:
 			return
-		if self._micOn or pre is True:
-			log.info("TypelessAccess: Alt+Shift ignored (dictation already on, overlay before = %s)" % pre)
+		# The answer to an earlier question can still be on the overlay: a new question is allowed then.
+		if self._micOn or (pre is True and kind == TRANSLATE):
+			log.info("TypelessAccess: %s keys ignored (dictation already on = %s, overlay before = %s)" % (kind, self._micOn, pre))
 			return
 		self._lastTap = eventTime
 		self._micOn = True
-		self._translating = True
+		self._kind = kind
 		self._recordingSince = eventTime
-		log.info("TypelessAccess: Alt+Shift -> translation started (announced at once)")
-		self._onMicChange(True, "بدأت الترجمة")
-		core.callLater(TRANSLATE_CONFIRM_MS + 300, self._confirmTranslate, eventTime)
+		if kind == TRANSLATE:
+			side = {0xA0: "left", 0xA1: "right"}.get(self._altShiftKey, "unknown")
+			log.info("TypelessAccess: Alt+Shift -> translation started (announced at once, %s Shift)" % side)
+		else:
+			log.info("TypelessAccess: Alt+Space -> Ask anything started (announced at once)")
+		log.info("TypelessAccess: right Alt was held %d ms, the second key came %d ms after it (0: before it), own hook %s" % (self._altHeld * 1000, self._comboGap * 1000, "on" if self._ownHookWanted else "off"))
+		self._onMicChange(True)
+		core.callLater(TRANSLATE_CONFIRM_MS + 300, self._confirmCombo, eventTime)
 
-	def _confirmTranslate(self, eventTime):
-		if not self._running or not self._translating or not self._micOn:
+	def _confirmCombo(self, eventTime, attempt=0):
+		kind = self._kind
+		if not self._running or kind == DICTATE or not self._micOn or eventTime != self._recordingSince:
 			return
 		try:
 			state = _statusExpanded(self._statusHolder, force=True)
 		except Exception:
 			state = None
-		if state is True:
-			log.info("TypelessAccess: translation confirmed, the overlay is open")
+		texts = self._logOverlay("%s, 1 second after the start" % kind)
+		# The overlay names the mode. "Thinking" is always there in the English interface: without it
+		# the interface is in another language, and nothing can be concluded.
+		if state is True and "Thinking" in texts and not any(t.startswith(MODE_TEXTS[kind]) for t in texts):
+			# Typeless missed the Shift or Space and is taking plain dictation.
+			log.info("TypelessAccess: Typeless started a dictation instead of %s" % kind)
+			self._kind = DICTATE
+			if self._tapAnnounce:
+				self._say(INSTEAD_TEXTS[kind], "start")
 			return
-		log.info("TypelessAccess: Alt+Shift did not open the Typeless overlay (%s), announcement withdrawn" % state)
+		if state is True:
+			log.info("TypelessAccess: %s confirmed, the overlay is open" % kind)
+			return
+		if kind == ASK and attempt == 0:
+			# Not seen in testing yet how fast its overlay opens: look once more before taking it back.
+			core.callLater(1000, self._confirmCombo, eventTime, 1)
+			return
+		log.info("TypelessAccess: %s did not open the Typeless overlay (%s), announcement withdrawn" % (kind, state))
+		if kind == ASK:
+			self._logWindows()
 		self._micOn = False
-		self._translating = False
+		self._kind = DICTATE
 		self._session += 1
 		self._stopCatcher()
-		ui.message("لم تبدأ الترجمة")
+		ui.message(FAILED_TEXTS[kind])
+
+	def _logWindows(self, session=None):
+		"""Note the visible Typeless windows (title and size only) in the NVDA log: it shows where
+		Typeless puts an answer."""
+		if not self._running or (session is not None and session != self._session):
+			return
+		found = []
+
+		def callback(hwnd, lParam):
+			try:
+				if _user32.IsWindowVisible(hwnd) and _isTypelessWindow(hwnd):
+					rect = wintypes.RECT()
+					_user32.GetWindowRect(hwnd, ctypes.byref(rect))
+					found.append("%r %dx%d" % (_windowText(hwnd), rect.right - rect.left, rect.bottom - rect.top))
+			except Exception:
+				pass
+			return True
+
+		try:
+			_user32.EnumWindows(_EnumWindowsProc(callback), 0)
+			log.info("TypelessAccess: visible Typeless windows: %s" % "; ".join(found))
+		except Exception:
+			log.debugWarning("Typeless Access: window list failed", exc_info=True)
+
+	def _openedByThisPress(self, eventTime):
+		"""Typeless can open its overlay before we get to look at it on the key press. The regular
+		checks tell the difference: they saw it closed just before the press."""
+		pressed = self._altPressedAt if 0 <= eventTime - self._altPressedAt < TAP_MAX_SECONDS + 0.5 else eventTime
+		if self._pollAt < pressed - 1.0:
+			return False  # no recent check (NVDA was busy): nothing to compare with
+		return self._overlayOpenAt is None or self._overlayOpenAt >= pressed
+
+	def _logOverlay(self, when):
+		"""Note the size and short texts of the Typeless overlay in the NVDA log. Returns its texts."""
+		texts = []
+		try:
+			hwnd = self._statusHolder.get("hwnd")
+			rect = wintypes.RECT()
+			_user32.GetWindowRect(hwnd, ctypes.byref(rect))
+			texts = self._statusTexts()
+			log.info("TypelessAccess: overlay %s: %dx%d, texts %s" % (when, rect.right - rect.left, rect.bottom - rect.top, [t[:25] for t in texts[:6]]))
+		except Exception:
+			log.debugWarning("Typeless Access: overlay not readable", exc_info=True)
+		return texts
+
+	def _verifyStart(self, eventTime, attempt=0):
+		"""Typeless sometimes does not react to a tap: then "dictation started" was not true. Say so,
+		and do not take the next tap for a stop."""
+		if not self._running or not self._micOn or self._kind != DICTATE or self._recordingSince != eventTime:
+			return
+		try:
+			state = _statusExpanded(self._statusHolder, force=True)
+		except Exception:
+			state = None
+		if state is not False:
+			return
+		if attempt == 0:
+			core.callLater(700, self._verifyStart, eventTime, 1)
+			return
+		self._logOverlay("after a start that Typeless did not make")
+		log.info("TypelessAccess: Typeless did not start on that tap, announcement withdrawn")
+		self._micOn = False
+		self._session += 1
+		self._stopCatcher()
+		if self._tapAnnounce:
+			self._say(FAILED_TEXTS[DICTATE], "stop")
+
+	def _verifyStop(self, eventTime, attempt=0):
+		"""Did Typeless really stop? If its overlay is still open with no text long after a plain
+		dictation ended, it did not react to that tap and is still listening."""
+		if not self._running or self._micOn or self._caught or self._lastTap != eventTime:
+			return
+		if (self._pendingKind or DICTATE) != DICTATE:
+			return
+		try:
+			if _statusExpanded(self._statusHolder, force=True) is not True:
+				return
+		except Exception:
+			return
+		if attempt == 0:
+			core.callLater(3000, self._verifyStop, eventTime, 1)
+			return
+		log.info("TypelessAccess: Typeless is still listening after that tap, state corrected")
+		self._micOn = True
+		self._kind = DICTATE
+		self._pendingKind = None
+		self._recordingSince = eventTime
+		self._correctedAt = time.time()
+		self._recordingCheckAt = time.time() + RECORDING_CHECK_SECONDS
+		self._ensureCatcher()
+		if self._tapAnnounce:
+			self._say("ما زال Typeless يستمع", "start")
 
 	def _altTap(self, eventTime=None, pre=None):
 		if not self._running:
@@ -896,7 +1090,19 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			return
 		self._lastTap = eventTime
 		before = self._micOn
-		log.info("TypelessAccess: tap, overlay before the press = %s, add-on state = %s" % (pre, self._micOn))
+		if pre is True and not self._micOn and self._openedByThisPress(eventTime):
+			log.info("TypelessAccess: the overlay opened with this very press, so it was closed before it")
+			pre = False
+		log.info("TypelessAccess: tap, overlay before the press = %s, add-on state = %s, held %d ms, own hook %s" % (pre, self._micOn, self._altHeld * 1000, "on" if self._ownHookWanted else "off"))
+		if (not self._micOn and self._pendingKind and self._lastOff and not self._caught and pre is True
+				and 0 <= eventTime - self._lastOff < RESULT_WAIT_SECONDS):
+			log.info("TypelessAccess: tap while the result (%s) is still being processed, read as its stop again" % self._pendingKind)
+			self._ensureCatcher()
+			if self._tapAnnounce:
+				tones.beep(440, 70)
+				self._say(STOP_TEXTS[self._pendingKind], "stop")
+			core.callLater(3000, self._verifyStop, eventTime)
+			return
 		if not self._micOn and eventTime - self._lastOff > OVERLAY_RESYNC_SECONDS:
 			# We think dictation is off, long after the last stop. If the Typeless overlay is open,
 			# a start tap was lost (for example while NVDA froze): this tap is really the stop.
@@ -913,19 +1119,22 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			try:
 				if pre is False:
 					self._micOn = False
-					self._translating = False
+					self._kind = DICTATE
 					self._stopCatcher()
 			except Exception:
 				pass
 		if not self._micOn:
 			self._micOn = True
 			self._recordingSince = eventTime
+			self._doubtfulStart = pre is True
 			log.info("TypelessAccess: right-Alt tap -> start (was %s)" % before)
 			self._onMicChange(True)
+			core.callLater(700, self._verifyStart, eventTime)
 		else:
 			self._micOn = False
 			log.info("TypelessAccess: right-Alt tap -> stop")
 			self._onMicChange(False)
+			core.callLater(3000, self._verifyStop, eventTime)
 
 	@script(
 		description="Typeless: تشغيل أو إيقاف إعلان بدء الإملاء وتوقفه عند نقر Alt الأيمن",
@@ -945,7 +1154,17 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			now = time.time()
 			if self._typelessUp:
 				try:
-					self._lastSample = (now, _statusExpanded(self._statusHolder))
+					state = _statusExpanded(self._statusHolder)
+					self._lastSample = (now, state)
+					self._pollAt = now
+					if state is not True:
+						self._overlayOpenAt = None
+					elif self._overlayOpenAt is None:
+						self._overlayOpenAt = now
+						if not self._ownHookWanted and now - self._lastHookPress > 3.0:
+							log.info("TypelessAccess: the overlay opened but no right-Alt press was seen, installing our own key hook")
+							self._ownHookWanted = True
+							self._rehook()
 				except Exception:
 					pass
 			if self._micOn:
@@ -955,7 +1174,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 					catcher.deadline = now + CAPTURE_SECONDS
 				if now >= self._recordingCheckAt:
 					self._checkStillRecording(now)
-			elif (now - self._lastOff) < AFTER_STOP_SECONDS:
+			elif (now - self._lastOff) < AFTER_STOP_SECONDS and not self._caught:
+				# (Reading the overlay keeps Typeless busy: not done any more once the text has arrived.)
 				self._tick += 1
 				if self._tick % 2 == 0:
 					self._checkStatus()
@@ -977,7 +1197,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		# The dictation ended without us seeing it. Forget it quietly: there is nothing to announce.
 		log.info("TypelessAccess: no second tap, dictation state reset")
 		self._micOn = False
-		self._translating = False
+		self._kind = DICTATE
 		self._stopCatcher()
 
 	# ---------- catching the dictated text ----------
@@ -1095,12 +1315,14 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			self._catcher = None
 			self._caught = True
 		now = time.time()
-		if self._micOn and now - self._lastOff > LATE_TEXT_SECONDS:
+		if self._micOn and (now - self._lastOff > LATE_TEXT_SECONDS or now - self._correctedAt < SWAPPED_TEXT_SECONDS):
 			try:
 				overlayOpen = _statusExpanded(self._statusHolder, force=True)
 			except Exception:
 				overlayOpen = None
-			if overlayOpen is True:
+			swapped = 0 <= now - self._correctedAt < SWAPPED_TEXT_SECONDS or self._doubtfulStart and self._kind == DICTATE and now - self._recordingSince < SWAPPED_TEXT_SECONDS
+			if (overlayOpen is True or self._kind == ASK) and not swapped:
+				# (Ask anything copies the selected text itself when it starts.)
 				# Typeless is still recording, so this text did not come from Typeless:
 				# the user copied something. Do not read it, and keep watching for the dictation.
 				log.info("TypelessAccess: clipboard changed during the dictation (a copy by the user), ignored")
@@ -1112,7 +1334,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			# dictation is running means we are out of step (a tap was lost): reset to "stopped".
 			log.info("TypelessAccess: dictated text arrived while the add-on thought dictation was running, state reset to stopped")
 			self._micOn = False
-			self._translating = False
+			self._kind = DICTATE
 			self._lastOff = now
 			self._caught = True
 		# (Text from an older watcher is still worth reading, but it does not settle this dictation.)
@@ -1122,11 +1344,12 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		else:
 			log.info("TypelessAccess: text caught but automatic reading is off")
 
-	def _onMicChange(self, on, startText="بدأ الإملاء"):
+	def _onMicChange(self, on):
 		announce = self._tapAnnounce
 		if on:
 			self._session += 1
 			self._caught = False
+			self._pendingKind = None
 			self._startValue = None
 			self._startObj = None
 			self._seen = set()
@@ -1135,20 +1358,27 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			if announce:
 				tones.beep(880, 70)
 				log.info("TypelessAccess: start tones played")
-				if self._translating:
+				if self._kind == TRANSLATE:
 					# A second, higher tone marks translation, in case the speech is cut off.
 					tones.beep(1175, 70)
-				self._say(startText, "start")
+				elif self._kind == ASK:
+					# A second, lower tone marks a question.
+					tones.beep(660, 70)
+				self._say(START_TEXTS[self._kind], "start")
 			else:
 				log.info("TypelessAccess: start announcement is off (NVDA+Alt+A)")
 			core.callLater(60, self._prepareCapture, self._session)
 		else:
 			if announce:
 				tones.beep(440, 70)
-				self._say("توقفت الترجمة" if self._translating else "توقف", "stop")
+				self._say(STOP_TEXTS[self._kind], "stop")
 			else:
 				log.info("TypelessAccess: stop announcement is off (NVDA+Alt+A)")
-			self._translating = False
+			self._pendingKind = self._kind
+			if self._kind == ASK:
+				for delay in (3000, 9000):
+					core.callLater(delay, self._logWindows, self._session)
+			self._kind = DICTATE
 			self._lastOff = time.time()
 			self._ensureCatcher()
 			core.callLater(FALLBACK_DELAYS[0], self._fieldFallback, self._session, 0)
@@ -1207,6 +1437,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		longText = " ".join(s for s in spoken if s not in KNOWN.values())
 		if longText:
 			self._lastText = longText
+			self._pendingKind = None
 		ui.message(message)
 
 	# ---------- scripts ----------
@@ -1297,6 +1528,9 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		category=CATEGORY,
 	)
 	def script_statsAnywhere(self, gesture):
+		self._statsAnywhere()
+
+	def _statsAnywhere(self, attempt=0):
 		try:
 			tl, parts = self._statsNow()
 		except Exception:
@@ -1309,6 +1543,16 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		if parts:
 			ui.message("، ".join(parts))
 			return
+		if attempt == 0:
+			# The Settings dialog hides the page behind it: close it, then look again.
+			try:
+				closed = tl._closeSettingsDialog(self._mainRoot())
+			except Exception:
+				closed = None
+				log.debugWarning("TypelessAccess close dialog", exc_info=True)
+			if closed:
+				core.callLater(900, self._statsAnywhere, 1)
+				return
 		# Not on the Home page: open it in the background, then try again.
 		opened = False
 		try:

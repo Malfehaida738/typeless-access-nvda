@@ -80,19 +80,70 @@ _user32.FindWindowExW.argtypes = [wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR
 _user32.FindWindowExW.restype = wintypes.HWND
 _user32.GetForegroundWindow.argtypes = []
 _user32.GetForegroundWindow.restype = wintypes.HWND
+_user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+_user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+_user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+_user32.GetWindowTextW.restype = ctypes.c_int
+
+
+def _isEmpty(obj):
+	try:
+		return obj is None or obj.firstChild is None
+	except Exception:
+		return True
+
+
+def _windowPid(hwnd):
+	pid = wintypes.DWORD()
+	_user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+	return pid.value
+
+
+def _windowRoot(hwnd):
+	"""The web content of a Typeless window, or None when there is none or it is empty."""
+	from NVDAObjects.IAccessible import getNVDAObjectFromEvent
+	child = None
+	for attempt in range(5):
+		child = _user32.FindWindowExW(hwnd, child, "Chrome_RenderWidgetHostHWND", None)
+		if not child:
+			return None
+		obj = getNVDAObjectFromEvent(child, OBJID_CLIENT, 0)
+		if not _isEmpty(obj):
+			return obj
+	return None
+
+
+def _mainWindow(pid):
+	"""The main Typeless window (title "Typeless") of the given process."""
+	hwnd = None
+	for attempt in range(20):
+		hwnd = _user32.FindWindowExW(None, hwnd, "Chrome_WidgetWin_1", "Typeless")
+		if not hwnd:
+			return None
+		if _windowPid(hwnd) == pid:
+			return hwnd
+	return None
 
 
 def _typelessRoot():
 	"""The web document of the Typeless window. The top-level window object has no children
 	to walk in Typeless 2.11, so go to the Chromium render widget (or climb from the focus)."""
 	try:
-		from NVDAObjects.IAccessible import getNVDAObjectFromEvent
 		hwnd = _user32.GetForegroundWindow()
-		child = _user32.FindWindowExW(hwnd, None, "Chrome_RenderWidgetHostHWND", None) if hwnd else None
-		if child:
-			obj = getNVDAObjectFromEvent(child, OBJID_CLIENT, 0)
-			if obj is not None:
-				return obj
+		if hwnd:
+			root = _windowRoot(hwnd)
+			if root is not None:
+				return root
+			# Another Typeless window (such as the small Status one) can be in front with nothing in it:
+			# the shortcuts are about the main window.
+			title = ctypes.create_unicode_buffer(100)
+			_user32.GetWindowTextW(hwnd, title, 100)
+			main = _mainWindow(_windowPid(hwnd))
+			log.info("TypelessAccess: the window in front (%r) has no content, main window found: %s" % (title.value, bool(main)))
+			if main and main != hwnd:
+				root = _windowRoot(main)
+				if root is not None:
+					return root
 	except Exception:
 		log.debugWarning("TypelessAccess: render widget lookup failed", exc_info=True)
 	try:
@@ -293,7 +344,9 @@ class _Collector(object):
 				if name == HELP_NAME:
 					label = "المساعدة وميزات البرنامج وملاحظات الإصدار (Help)"
 				elif name == "Add another" and context:
-					label = "Add another - " + context[0]
+					# The title is the text just before "Press to start and stop...".
+					hints = [i for i, t in enumerate(context) if i and t.startswith(SHORTCUT_HINT)]
+					label = "Add another - " + (context[hints[-1] - 1] if hints else context[0])
 			return label, key
 		# Unnamed controls
 		if role == Role.BUTTON:
@@ -503,6 +556,246 @@ def _iconByGeometry(obj, root):
 	return None
 
 
+# ---------- The Settings dialog (Typeless 2.17) ----------
+# Settings opens as a dialog over the page. While it is open, the page behind it is usually hidden
+# from screen readers, but not always. Either way the main pages are reached only after closing it:
+# pressing a sidebar button behind the open dialog would change a page the user cannot get to.
+DIALOG_TABS = {
+	"Account": "account",
+	"Settings": "settings",
+	"Personalization": "personalization",
+	"About": "about",
+	"Help": "help",
+}
+# Pages that can open in the browser.
+OPENS_OUTSIDE = ("help", "contact")
+DIALOG_CLOSE = ("closeDialog", "إغلاق نافذة الإعدادات (Close)")
+SHORTCUT_HINT = "Press to start and stop"
+_dialogCache = {}
+
+
+def _settingsDialog(root, force=False):
+	"""The open Settings dialog: {"tabs": key -> button, "close": button or None,
+	"names": [(button, (key, label))]}, or None when it is not open. Cached for a moment per window."""
+	if root is None:
+		return None
+	try:
+		hwnd = root.windowHandle
+	except Exception:
+		hwnd = None
+	now = time.time()
+	hit = _dialogCache.get(hwnd)
+	if not force and hit is not None and 0 <= now - hit[1] < 3.0:
+		return hit[0]
+	info = None
+	branch = _dialogBranch(root)
+	if branch is not None:
+		info = _readSettingsDialog(branch)
+		if info is not None and info["close"] is None:
+			# The settings can sit beside the tabs rather than under the same part.
+			info = _readSettingsDialog(root) or info
+	_logSlow("Settings dialog check", now)
+	if len(_dialogCache) > 20:
+		_dialogCache.clear()
+	_dialogCache[hwnd] = (info, now)
+	return info
+
+
+def _logSlow(what, started):
+	"""Note in the NVDA log any step that is long enough to be felt."""
+	took = time.time() - started
+	if took > 0.2:
+		log.info("TypelessAccess: slow step: %s took %d ms" % (what, int(took * 1000)))
+
+
+def _children(node, limit=50):
+	out = []
+	try:
+		child = node.firstChild
+		while child is not None and len(out) < limit:
+			out.append(child)
+			child = child.next
+	except Exception:
+		pass
+	return out
+
+
+def _startsWithDialogTab(branch, limit=40):
+	"""Does this part of the page begin with a tab of the Settings dialog?
+	Its tabs come before any text, so stop at the first text or named button:
+	every node costs several milliseconds."""
+	stack = [branch]
+	count = 0
+	while stack and count < limit:
+		node = stack.pop()
+		count += 1
+		try:
+			role = node.role
+			if role == Role.STATICTEXT:
+				return False
+			if role == Role.BUTTON:
+				name = _rawName(node)
+				if name:
+					return name in DIALOG_TABS
+				continue
+		except Exception:
+			continue
+		stack.extend(reversed(_children(node)))
+	return False
+
+
+def _dialogBranch(root):
+	"""The part of the page that holds the open Settings dialog, or None. The dialog is added
+	after the page, beside it, so look at the parts from the last to the first."""
+	node = root
+	for depth in range(10):
+		kids = _children(node)
+		for kid in reversed(kids[-5:]):
+			if _startsWithDialogTab(kid):
+				return kid
+		full = [k for k in kids if not _isEmpty(k)]
+		if len(full) != 1:
+			return None
+		node = full[0]
+	return None
+
+
+def _findPageButton(root, key):
+	"""The sidebar button that opens a page. Stops at the first match: the sidebar comes first."""
+	stack = [root]
+	count = 0
+	while stack and count < 1500:
+		node = stack.pop()
+		count += 1
+		try:
+			if node.role == Role.BUTTON:
+				name = _rawName(node)
+				if name:
+					found = NAME_KEYS.get(name)
+				else:
+					nav = _navFromText(node)
+					if nav:
+						found = nav[0]
+					else:
+						icon = _sidebarIcon(node, root)
+						found = icon[0] if icon else None
+				if found == key:
+					return node
+				continue
+			kids = []
+			child = node.firstChild
+			while child is not None and len(kids) < 200:
+				kids.append(child)
+				child = child.next
+			stack.extend(reversed(kids))
+		except Exception:
+			continue
+	return None
+
+
+def _readSettingsDialog(root):
+	tabs = {}
+	unnamed = []  # (button, label or None)
+	texts = []  # texts since the previous button
+	section = ""  # the shortcut (Dictate, Translate...) whose keys are being read
+	stack = [root]
+	count = 0
+	while stack and count < 1500:
+		node = stack.pop()
+		count += 1
+		try:
+			role = node.role
+			if role == Role.STATICTEXT:
+				name = _rawName(node)
+				if name.startswith(SHORTCUT_HINT):
+					section = texts[-1] if texts else ""
+					texts = []
+				elif name:
+					texts.append(name)
+				continue
+			if role == Role.BUTTON:
+				name = _rawName(node)
+				if name in DIALOG_TABS:
+					tabs.setdefault(DIALOG_TABS[name], node)
+				elif not name:
+					label = None
+					if section:
+						label = "حذف الاختصار %s - %s" % (" + ".join(texts), section)
+					unnamed.append((node, label))
+				else:
+					# "Add another" ends the keys of one shortcut.
+					section = ""
+				texts = []
+				continue
+			kids = []
+			child = node.firstChild
+			while child is not None and len(kids) < 200:
+				kids.append(child)
+				child = child.next
+			stack.extend(reversed(kids))
+		except Exception:
+			continue
+	if not all(k in tabs for k in ("account", "personalization", "about")):
+		return None
+	close = _dialogCloseButton(tabs["account"], [b for b, label in unnamed])
+	names = []
+	for button, label in unnamed:
+		if button is close:
+			names.append((button, DIALOG_CLOSE))
+		elif label:
+			names.append((button, (None, label)))
+	return {"tabs": tabs, "close": close, "names": names}
+
+
+def _dialogCloseButton(firstTab, buttons):
+	"""The unnamed X in the top right corner: the rightmost small button level with the first tab."""
+	best = None
+	bestLeft = None
+	try:
+		tl, tt, tw, th = firstTab.location
+	except Exception:
+		return None
+	for b in buttons:
+		try:
+			l, t, w, h = b.location
+		except Exception:
+			continue
+		if w <= 0 or h <= 0 or abs(w - h) > 6 or l <= tl + tw:
+			continue
+		if t + h < tt - th or t > tt + th // 2:
+			continue
+		if best is None or l > bestLeft:
+			best, bestLeft = b, l
+	return best
+
+
+def _closeSettingsDialog(root):
+	"""Close the Settings dialog. True when its close button was pressed, False when it could not be,
+	None when the dialog is not open."""
+	info = _settingsDialog(root, force=True)
+	if info is None:
+		return None
+	_dialogCache.clear()
+	if info["close"] is None:
+		log.info("TypelessAccess: Settings dialog open, but its close button was not found")
+		return False
+	try:
+		info["close"].doAction()
+	except Exception:
+		log.info("TypelessAccess: could not press the close button of the Settings dialog", exc_info=True)
+		return False
+	log.info("TypelessAccess: Settings dialog closed")
+	return True
+
+
+def _dialogButtonName(obj, info):
+	"""(key, label) for an unnamed button of the Settings dialog, or None."""
+	for button, found in info["names"]:
+		if button == obj:
+			return found
+	return None
+
+
 def _iconCacheKey(obj):
 	"""(window, node id) when the node has a lasting id, else (window, place on screen).
 	Returns the key and whether it is a lasting one."""
@@ -544,6 +837,40 @@ def _looksLikeSidebarRow(buttons, root):
 		return True
 
 
+_user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+_user32.GetAncestor.restype = wintypes.HWND
+_mainWindowCache = {}
+
+
+def _inMainWindow(obj):
+	"""Is this object in the main Typeless window? The buttons of the small dictation overlay need no
+	names from us, and looking for them kept Typeless busy during every dictation."""
+	try:
+		hwnd = obj.windowHandle
+		hit = _mainWindowCache.get(hwnd)
+		if hit is None:
+			title = ctypes.create_unicode_buffer(100)
+			_user32.GetWindowTextW(_user32.GetAncestor(hwnd, 2), title, 100)  # 2: GA_ROOT
+			hit = title.value != "Status"
+			if len(_mainWindowCache) > 50:
+				_mainWindowCache.clear()
+			_mainWindowCache[hwnd] = hit
+		return hit
+	except Exception:
+		return True
+
+
+def _outsideSidebar(obj, root):
+	"""Is this button clearly not a sidebar icon (too far right) and too large for a chart arrow?
+	True for the buttons of the History rows, so they cost almost nothing."""
+	try:
+		l, t, w, h = obj.location
+		rl, rt, rw, rh = root.location
+	except Exception:
+		return False
+	return rw > 0 and w > 16 and l > rl + rw * 0.4
+
+
 def _sidebarIcon(obj, root=None):
 	"""For the unnamed icons beside the Help button: returns (key, label) or None."""
 	cacheKey, lasting = _iconCacheKey(obj)
@@ -556,52 +883,64 @@ def _sidebarIcon(obj, root=None):
 	result = None
 	siblings = []
 	hasHelp = False
-	try:
-		parent = obj.parent
-		child = parent.firstChild
-		n = 0
-		while child is not None and n < 30:
-			n += 1
-			if child.role == Role.BUTTON:
-				name = _rawName(child)
-				if name == HELP_NAME:
-					hasHelp = True
-				elif not name:
-					siblings.append(child)
-			child = child.next
-		if hasHelp and siblings:
-			siblings.sort(key=lambda o: (o.location[0] if o.location else 0))
-			for i, s in enumerate(siblings):
-				if s == obj and i < len(SIDEBAR_ICONS):
-					result = SIDEBAR_ICONS[i]
-					break
-		elif len(siblings) == 4 and all(o.location and o.location[2] <= 100 for o in siblings) and _looksLikeSidebarRow(siblings, root):
-			# Typeless 2.11: the Help button has no name any more, so there are 4 unnamed icons.
-			siblings.sort(key=lambda o: o.location[0])
-			icons = SIDEBAR_ICONS + [HELP_ICON]
-			for i, s in enumerate(siblings):
-				if s == obj:
-					result = icons[i]
-					break
-	except Exception:
-		result = None
-	if result is None:
+	dialog = None
+	# Cheap answers first: this runs for every unnamed button while NVDA reads the page.
+	look = not _rawName(obj)
+	if look:
 		if root is None:
 			try:
 				root = _rootFor(obj)
 			except Exception:
 				root = None
+		dialog = _settingsDialog(root)
+		if dialog is not None:
+			result = _dialogButtonName(obj, dialog)
+			look = False if result else not _outsideSidebar(obj, root)
+		elif _outsideSidebar(obj, root):
+			look = False
+	if look:
 		try:
-			result = _iconByGeometry(obj, root)
+			parent = obj.parent
+			child = parent.firstChild
+			n = 0
+			while child is not None and n < 30:
+				n += 1
+				if child.role == Role.BUTTON:
+					name = _rawName(child)
+					if name == HELP_NAME:
+						hasHelp = True
+					elif not name:
+						siblings.append(child)
+				child = child.next
+			if hasHelp and siblings:
+				siblings.sort(key=lambda o: (o.location[0] if o.location else 0))
+				for i, s in enumerate(siblings):
+					if s == obj and i < len(SIDEBAR_ICONS):
+						result = SIDEBAR_ICONS[i]
+						break
+			elif len(siblings) == 4 and all(o.location and o.location[2] <= 100 for o in siblings) and _looksLikeSidebarRow(siblings, root):
+				# Typeless 2.11: the Help button has no name any more, so there are 4 unnamed icons.
+				siblings.sort(key=lambda o: o.location[0])
+				icons = SIDEBAR_ICONS + [HELP_ICON]
+				for i, s in enumerate(siblings):
+					if s == obj:
+						result = icons[i]
+						break
 		except Exception:
 			result = None
+		if result is None:
+			try:
+				result = _iconByGeometry(obj, root)
+			except Exception:
+				result = None
 	_diagLog("unnamed button %s -> %s" % (cacheKey[1:] if cacheKey else None, result[1] if result else None))
-	if result is None:
+	if result is None and look:
 		_layoutLog(hasHelp, siblings)
 	if cacheKey is not None:
 		if len(_sidebarCache) > 500:
 			_sidebarCache.clear()
-		ttl = 30.0 if lasting else 3.0
+		# In the dialog "no name" is remembered only briefly: it may still have been loading.
+		ttl = 30.0 if lasting and (result or dialog is None) else 3.0
 		_sidebarCache[cacheKey] = (result, now, ttl)
 	return result
 
@@ -844,8 +1183,63 @@ def _allTexts(root, limit=3000):
 	return out
 
 
+def _reversedTexts(root, limit=400):
+	"""The static texts of the page from the last to the first, one at a time."""
+	stack = [root]
+	count = 0
+	while stack and count < limit:
+		node = stack.pop()
+		count += 1
+		try:
+			if node.role == Role.STATICTEXT:
+				name = (node.name or "").strip()
+				if name:
+					yield name, node
+				continue
+		except Exception:
+			continue
+		stack.extend(_children(node, 300))
+
+
+def _statsTexts(root):
+	"""The texts of the stats, without reading the hundreds of day squares of the activity chart:
+	from the top down to the last streak, then the personalization figure from the bottom up."""
+	first = []
+	stack = [root]
+	count = 0
+	while stack and count < 3000:
+		node = stack.pop()
+		count += 1
+		try:
+			if node.role == Role.STATICTEXT:
+				name = (node.name or "").strip()
+				if name:
+					first.append(name)
+					if name == "Longest streak":
+						break
+				continue
+		except Exception:
+			continue
+		stack.extend(reversed(_children(node, 300)))
+	else:
+		return first
+	last = []
+	for name, node in _reversedTexts(root):
+		if name == "Longest streak":
+			break
+		if name == "Personalization":
+			last = [name]
+		elif last:
+			if not re.match(r"^[\d.,]+\s?%?$|^%$", name):
+				break
+			last.insert(0, name)
+	return first + last
+
+
 def _statsSummary(root):
-	texts = [t for t, o in _allTexts(root)]
+	started = time.time()
+	texts = _statsTexts(root)
+	_logSlow("reading the stats", started)
 	labels = dict(STAT_LABELS)
 	parts = []
 	value = []
@@ -861,24 +1255,30 @@ def _statsSummary(root):
 
 
 def _clickTextControl(root, text):
-	"""Click a clickable text such as 'Check for updates' (tries the text, then its parents)."""
-	for t, obj in _allTexts(root):
-		if t == text:
+	"""Click a clickable text such as 'Check for updates' (tries the text, then its parents).
+	Looks from the end of the page, where that link is. None when the text is not there."""
+	started = time.time()
+	target = None
+	for name, obj in _reversedTexts(root, 1500):
+		if name == text:
 			target = obj
-			for attempt in range(4):
-				if target is None:
-					break
-				try:
-					target.doAction()
-					return True
-				except Exception:
-					pass
-				try:
-					target = target.parent
-				except Exception:
-					target = None
-			return False
-	return None
+			break
+	_logSlow("finding " + text, started)
+	if target is None:
+		return None
+	for attempt in range(4):
+		if target is None:
+			break
+		try:
+			target.doAction()
+			return True
+		except Exception:
+			pass
+		try:
+			target = target.parent
+		except Exception:
+			target = None
+	return False
 
 
 _WEEKDAY_RE = re.compile(r"^[SMTWF]$")
@@ -904,6 +1304,7 @@ class AppModule(appModuleHandler.AppModule):
 		super().__init__(*args, **kwargs)
 		self._lastFocus = None
 		self._tabDir = 0
+		self._pressedAt = {}  # page key -> when its button was pressed
 		# Every Typeless launch gets a fresh budget of log lines, and the log says which version it is.
 		_diag[0] = 0
 		try:
@@ -979,7 +1380,7 @@ class AppModule(appModuleHandler.AppModule):
 				from NVDAObjects.IAccessible import IAccessible as _IA2Base
 				if isinstance(obj, _IA2Base):
 					clsList.insert(0, TypelessDocument)
-			elif role == Role.BUTTON and not _rawName(obj):
+			elif role == Role.BUTTON and _inMainWindow(obj) and not _rawName(obj):
 				clsList.insert(0, SidebarIconButton)
 		except Exception:
 			log.debugWarning("TypelessAccess overlay", exc_info=True)
@@ -990,26 +1391,65 @@ class AppModule(appModuleHandler.AppModule):
 		collector.walk(root)
 		return collector.items
 
-	def _goTo(self, key, spoken):
+	def _leftTypeless(self):
+		"""Is another program in front now (the browser that Help opens, for example)?"""
 		try:
-			items = self._collect()
+			hwnd = _user32.GetForegroundWindow()
+			pid = _windowPid(hwnd) if hwnd else 0
+			return bool(pid) and pid != self.processID
 		except Exception:
-			log.debugWarning("Typeless Access: collect failed", exc_info=True)
-			items = []
-		for item in items:
-			if item["key"] == key:
-				try:
-					item["obj"].doAction()
-					ui.message(spoken)
-				except Exception:
-					ui.message("تعذر فتح " + spoken)
-				return
+			return False
+
+	def _goTo(self, key, spoken, attempt=0):
+		if self._leftTypeless():
+			# Help opens in the browser: Typeless is not in front any more, so there is nothing to look for.
+			log.info("TypelessAccess: %s: another program is in front now, nothing more to do" % key)
+			return
+		if key in OPENS_OUTSIDE and 0 <= time.time() - self._pressedAt.get(key, 0) < 5.0:
+			# The browser needs a moment to come up: do not open the page twice or say it was not found.
+			log.info("TypelessAccess: %s was opened a moment ago, waiting for the browser" % key)
+			return
+		root = _typelessRoot()
+		# The Settings dialog hides the main pages: use its own tab, or close it and try again.
+		dialog = _settingsDialog(root, force=True)
+		if dialog is not None:
+			if key in dialog["tabs"]:
+				self._press(dialog["tabs"][key], spoken, key)
+			elif attempt == 0 and _closeSettingsDialog(root):
+				core.callLater(250, self._goTo, key, spoken, 1)
+			elif 0 < attempt < 6:
+				# It takes a moment to disappear.
+				core.callLater(250, self._goTo, key, spoken, attempt + 1)
+			else:
+				ui.message("نافذة الإعدادات مفتوحة. أغلقها ثم أعد المحاولة")
+			return
+		started = time.time()
+		target = _findPageButton(root, key)
+		_logSlow("finding " + key, started)
+		if target is not None:
+			self._press(target, spoken, key)
+			return
+		if attempt < 4 and (attempt > 0 or _isEmpty(root)):
+			# The page behind the dialog may not be back yet, or NVDA cannot see the page yet.
+			core.callLater(250, self._goTo, key, spoken, attempt + 1)
+			return
 		ui.message("لم أجد " + spoken + " في هذه الشاشة")
 		try:
 			# Leave a trace in the NVDA log: it shows what a new Typeless version changed.
-			_dumpTree(_typelessRoot())
+			_dumpTree(root)
 		except Exception:
 			log.debugWarning("Typeless Access: dump failed", exc_info=True)
+
+	def _press(self, obj, spoken, key):
+		_dialogCache.clear()
+		self._pressedAt[key] = time.time()
+		try:
+			obj.doAction()
+			log.info("TypelessAccess: opened %s" % key)
+			ui.message(spoken)
+		except Exception:
+			self._pressedAt.pop(key, None)
+			ui.message("تعذر فتح " + spoken)
 
 	@script(description="Typeless: قائمة بكل عناصر النافذة بأسماء واضحة", gesture="kb:NVDA+alt+e", category=CATEGORY)
 	def script_elementsList(self, gesture):
@@ -1065,39 +1505,31 @@ class AppModule(appModuleHandler.AppModule):
 
 	@script(description="Typeless: البحث عن تحديثات (Check for updates)", gesture="kb:alt+8", category=CATEGORY)
 	def script_checkUpdates(self, gesture):
-		done = None
+		self._checkUpdates()
+
+	def _checkUpdates(self, attempt=0):
 		try:
-			for item in self._collect():
-				if item["key"] == "updates":
-					target = item["obj"]
-					done = False
-					for attempt in range(4):
-						if target is None:
-							break
-						try:
-							target.doAction()
-							done = True
-							break
-						except Exception:
-							pass
-						try:
-							target = target.parent
-						except Exception:
-							target = None
-					break
-			if done is None:
-				done = _clickTextControl(_typelessRoot(), "Check for updates")
+			done = _clickTextControl(_typelessRoot(), "Check for updates")
 		except Exception:
+			log.debugWarning("TypelessAccess updates", exc_info=True)
 			done = False
+		if done is None and attempt < 3:
+			# The link sits on the Home page, which the Settings dialog hides.
+			if attempt > 0 or _closeSettingsDialog(_typelessRoot()):
+				core.callLater(400, self._checkUpdates, attempt + 1)
+				return
 		if done:
 			ui.message("جارٍ البحث عن تحديثات")
 		elif done is None:
-			ui.message("لم أجد Check for updates. افتح الإعدادات بـ Alt مع 4 ثم تبويب About")
+			ui.message("لم أجد Check for updates. افتح الصفحة الرئيسية بـ Alt مع 1 ثم أعد المحاولة")
 		else:
 			ui.message("تعذر الضغط على Check for updates")
 
 	@script(description="Typeless: قراءة إحصاءاتك والسلاسل (Streaks)", gesture="kb:alt+9", category=CATEGORY)
 	def script_readStats(self, gesture):
+		self._readStats()
+
+	def _readStats(self, attempt=0):
 		try:
 			parts = _statsSummary(_typelessRoot())
 		except Exception:
@@ -1105,5 +1537,8 @@ class AppModule(appModuleHandler.AppModule):
 			parts = []
 		if parts:
 			ui.message("، ".join(parts))
-		else:
-			ui.message("لم أجد الإحصاءات. افتح الصفحة الرئيسية أولاً بـ Alt مع 1")
+			return
+		if attempt < 3 and (attempt > 0 or _closeSettingsDialog(_typelessRoot())):
+			core.callLater(400, self._readStats, attempt + 1)
+			return
+		ui.message("لم أجد الإحصاءات. افتح الصفحة الرئيسية أولاً بـ Alt مع 1")
